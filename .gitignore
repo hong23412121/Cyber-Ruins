@@ -13,4 +13,5 @@
 !/Content/**/*.umap
 !/Content/**/*.csv
 !/Content/**/*.json
+!/Content/**/*.mp4
 !README.md
