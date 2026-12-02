@@ -325,8 +325,8 @@ EStateTreeRunStatus FStateTreeMeleeAttackTask::Tick(FStateTreeExecutionContext& 
 			const float Dist = FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), Target->GetActorLocation());
 			if (Dist <= InstanceData.HitRange)
 			{
-				UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 挥击命中 %s（距离 %.0f ≤ %.0f）→ 待玩家侧接伤害"),
-					*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.HitRange);
+				UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 挥击命中 %s（距离 %.0f ≤ %.0f）造成 %d 点伤害 → 待玩家侧接伤害"),
+					*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.HitRange, InstanceData.Damage);
 			}
 			else
 			{

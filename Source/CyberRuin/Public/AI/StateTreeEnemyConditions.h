@@ -187,6 +187,33 @@ struct CYBERRUIN_API FStateTreeTargetInRangeCondition : public FStateTreeConditi
 	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
 };
 
+/** 随机放行条件的实例数据 */
+USTRUCT()
+struct CYBERRUIN_API FStateTreeRandomChanceConditionInstanceData
+{
+	GENERATED_BODY()
+
+	/** 放行概率(0~1)：每次求值独立掷骰 */
+	UPROPERTY(EditAnywhere, Category = "Parameter", Meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float Chance = 1.f;
+};
+
+/**
+ * 随机放行（故障体"行为更随机"）：每次求值独立掷骰，概率 Chance 通过。
+ * 用于故障体看见目标后"瞥一眼理不理"——35% 不理会继续晃悠，敌我不分+时机不可预测。
+ */
+USTRUCT(Meta = (DisplayName = "随机放行 (Random Chance)", Category = "AI|Glitch"))
+struct CYBERRUIN_API FStateTreeRandomChanceCondition : public FStateTreeConditionBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FStateTreeRandomChanceConditionInstanceData;
+
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+
+	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
+};
+
 /** 攻击冷却就绪条件的实例数据 */
 USTRUCT()
 struct CYBERRUIN_API FStateTreeAttackReadyConditionInstanceData

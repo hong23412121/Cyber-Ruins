@@ -1,5 +1,8 @@
-# 《赛博遗迹》怪物 AI 测试关卡构建脚本（Docs/build_test_level.py）v4
+# 《赛博遗迹》怪物 AI 测试关卡构建脚本（Docs/build_test_level.py）v5
 # 运行：UnrealEditor-Cmd.exe CyberRuin.uproject -ExecutePythonScript=<本文件绝对路径> -unattended -nullrhi
+# v5 变更：新增故障体×2（敌我不分互殴验证对：西南远角 8.5m 间距，随机漫游互相发现后互殴，
+#          验证怪对怪伤害/受击/死亡链路；'all' 模式下可能远距离发现哨兵并攻击——设计内行为，
+#          逐怪隔离验证用 MONSTERS=glitch / MONSTERS=sentinel 等）
 # v4 变更：新增四怪摆位——掠食者（绕后/背刺）/裁决者（守盾/追杀）/审计官（追击桩）/蜂群 Hive（§七）。
 #          摆位全部以 PlayerStart 为基准，均在 NavMesh 覆盖内；实体外观/行为树已烘焙进各自 BP
 # v3 变更：不再从空白关卡程序化搭场景——改为以 main 默认地图 /Game/ThirdPerson/Lvl_ThirdPerson 为底版
@@ -20,6 +23,7 @@ PREDATOR_BP = '/Game/XuTang/BP_Enemy_Predator'
 ARBITER_BP = '/Game/XuTang/BP_Enemy_Arbiter'
 AUDITOR_BP = '/Game/XuTang/BP_Enemy_Auditor'
 SWARM_HIVE_BP = '/Game/XuTang/BP_SwarmHive'
+GLITCH_BP = '/Game/XuTang/BP_Enemy_Glitch'
 
 unreal.log('[build_test_level] v3 开始：以默认地图为底版构建 %s' % LEVEL_PATH)
 
@@ -126,7 +130,7 @@ nav.set_actor_scale3d(unreal.Vector(nav_size.x / 200.0, nav_size.y / 200.0, nav_
 unreal.log('[build_test_level] NavMesh 覆盖：中心 %s 尺寸 %s' % (nav_center, nav_size))
 
 # ---- 哨兵：巡逻区南侧 4m 处出生（距全部巡逻点 <25m，满足 PatrolRoute 自动抓取半径） ----
-# MONSTERS 环境变量：逐怪验证用（逗号分隔 sentinel/predator/arbiter/auditor/swarm，缺省 all 全摆）
+# MONSTERS 环境变量：逐怪验证用（逗号分隔 sentinel/predator/arbiter/auditor/swarm/glitch，缺省 all 全摆）
 MONSTERS = os.environ.get('MONSTERS', 'all').lower()
 
 
@@ -143,14 +147,14 @@ if want('sentinel'):
     unreal.log('[build_test_level] 哨兵出生点：(%s, %s)' % (sx, sy))
 
 
-def place_enemy(bp_path, label, offset_x, offset_y):
-    """以 PlayerStart 为基准摆怪：offset 单位 cm，射线落地 + 抬高 100 防埋地"""
+def place_enemy(bp_path, label, offset_x, offset_y, yaw=0.0):
+    """以 PlayerStart 为基准摆怪：offset 单位 cm，射线落地 + 抬高 100 防埋地；yaw 可指定出生朝向"""
     cls = unreal.EditorAssetLibrary.load_blueprint_class(bp_path)
     assert cls is not None, '找不到 %s（请先跑 -run=CyberRuinBuildAssets 生成资产）' % bp_path
     x, y = origin.x + offset_x, origin.y + offset_y
-    actor = spawn(cls, (x, y, ground_z(x, y) + 100))
+    actor = spawn(cls, (x, y, ground_z(x, y) + 100), unreal.Rotator(0, yaw, 0))
     actor.set_actor_label(label)
-    unreal.log('[build_test_level] %s 出生点：(%s, %s)' % (label, x, y))
+    unreal.log('[build_test_level] %s 出生点：(%s, %s) 朝向 %s°' % (label, x, y, yaw))
     return actor
 
 
@@ -176,8 +180,18 @@ if want('swarm'):
     hive.set_actor_label('BP_SwarmHive')
     unreal.log('[build_test_level] 蜂群 Hive 出生点：(%s, %s)' % (hx, hy))
 
+# ---- 故障体×2：PlayerStart 西南角（"最深处"模拟：远离玩家/其他怪，随机漫游 leash 20m 守区）。
+#      两只东西相距 6m 对视出生（A 朝 +X 看 B、B 朝 -X 看 A），开场即触发互相发现 → 65% 概率理会 →
+#      互殴（怪对怪 TryReceiveHit 真实伤害：受击动画/死亡/留尸全链路可观测）。
+#      注意：地板静态边界约 ±2000，摆位不得超出（超出会射线探不到地面坠入虚空）；
+#      'all' 模式下 B 随机扫描可能发现哨兵（约 15m）并攻击——敌我不分的设计内行为，
+#      隔离验证哨兵巡逻请用 MONSTERS=sentinel ----
+if want('glitch'):
+    place_enemy(GLITCH_BP, 'BP_Enemy_Glitch_A', -1900.0, -1900.0, 0.0)
+    place_enemy(GLITCH_BP, 'BP_Enemy_Glitch_B', -1300.0, -1900.0, -90.0)
+
 # ---- 保存 ----
 ok = unreal.EditorLevelLibrary.save_current_level()
 unreal.log('[build_test_level] 保存 %s：%s' % (LEVEL_PATH, '成功' if ok else '失败'))
 assert ok, '关卡保存失败'
-unreal.log('[build_test_level] 完成 v4：默认地图底版 + 巡逻点/演示墙/NavMesh + 哨兵/掠食者/裁决者/审计官/蜂群五怪')
+unreal.log('[build_test_level] 完成 v5：默认地图底版 + 巡逻点/演示墙/NavMesh + 哨兵/掠食者/裁决者/审计官/蜂群/故障体×2 六怪')

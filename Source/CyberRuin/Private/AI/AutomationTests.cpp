@@ -7,9 +7,11 @@
 #include "Misc/AutomationTest.h"
 
 #include "AI/AttackSlotSubsystem.h"
+#include "AI/CyberEnemyAIController.h"
 #include "AI/PatrolRouteComponent.h"
 #include "Engine/TargetPoint.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
 
 namespace
 {
@@ -133,6 +135,57 @@ bool FCyberRuinAttackSlotTest::RunTest(const FString& Parameters)
 	Slots->Release(Attackers[0]);
 	ATargetPoint* Replacement = SpawnPoint(World, FVector(305.f, 0.f, 0.f));
 	TestTrue(TEXT("释放后复用"), Slots->TryAcquireSlot(Replacement, Target, Ignored));
+
+	World->DestroyWorld(false);
+	return true;
+}
+
+// ---- 故障体互殴链路：TryReceiveHit 怪对怪真实伤害（超距落空→扣血→死亡→尸体免疫） ----
+// 故障体敌我不分的核心通路：乱拳任务对怪目标直接调对方 AIC 的 TryReceiveHit，
+// 本测试无头验证该链路（扣血/死亡置位/死后免疫/距离判定），不依赖项目 Content 资产
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCyberRuinGlitchMutualCombatTest, "CyberRuin.AI.Glitch.MutualCombat",
+	EAutomationTestFlags::EngineFilter | EAutomationTestFlags::EditorContext)
+
+bool FCyberRuinGlitchMutualCombatTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = MakeTestWorld(TEXT("CyberRuinGlitchCombatTest"));
+	if (!TestNotNull(TEXT("测试世界"), World))
+	{
+		return false;
+	}
+
+	// 两个怪壳 + 两个 AIC（无 StateTree 资产：OnPossess 跳过绑树，空树 StartLogic 仅告警，不影响战斗底座）
+	ACharacter* PawnA = World->SpawnActor<ACharacter>();
+	ACharacter* PawnB = World->SpawnActor<ACharacter>();
+	ACyberEnemyAIController* AICA = World->SpawnActor<ACyberEnemyAIController>();
+	ACyberEnemyAIController* AICB = World->SpawnActor<ACyberEnemyAIController>();
+	if (!TestNotNull(TEXT("怪壳 A"), PawnA) || !TestNotNull(TEXT("怪壳 B"), PawnB)
+		|| !TestNotNull(TEXT("AIC A"), AICA) || !TestNotNull(TEXT("AIC B"), AICB))
+	{
+		return false;
+	}
+
+	PawnA->SetActorLocation(FVector(0.f, 0.f, 0.f));
+	PawnB->SetActorLocation(FVector(100.f, 0.f, 0.f));
+	AICA->Possess(PawnA);
+	AICB->Possess(PawnB);
+	AICB->Health = 50.f;
+
+	// 超距落空：HitRange 250，把 B 拉到 400cm 外
+	PawnB->SetActorLocation(FVector(400.f, 0.f, 0.f));
+	TestFalse(TEXT("超距落空"), AICB->TryReceiveHit(PawnA, 250.f, 30));
+
+	// 贴身命中：真实扣血（50 → 20）
+	PawnB->SetActorLocation(FVector(100.f, 0.f, 0.f));
+	TestTrue(TEXT("贴身命中"), AICB->TryReceiveHit(PawnA, 250.f, 30));
+	TestTrue(TEXT("扣血 50→20"), FMath::IsNearlyEqual(AICB->Health, 20.f));
+
+	// 二连击致死：血量归零转死亡（bDead 置位，行为全停）
+	TestTrue(TEXT("二连击"), AICB->TryReceiveHit(PawnA, 250.f, 30));
+	TestTrue(TEXT("死亡置位"), AICB->bDead);
+
+	// 尸体免疫：死后不再挨打（故障体不会对着尸体永续挥拳的底座保障）
+	TestFalse(TEXT("尸体免疫"), AICB->TryReceiveHit(PawnA, 250.f, 30));
 
 	World->DestroyWorld(false);
 	return true;

@@ -11,10 +11,13 @@
  *   1. ST_Sentinel + BP_AIC_Sentinel + BP_Enemy_Sentinel —— 哨兵（巡逻/追击/攻击/解卡，方案 §11.2）
  *   2. ST_Predator + BP_AIC_Predator + BP_Enemy_Predator —— 掠食者（索敌漫游/绕后/背刺/被发现，§11.3）
  *   3. ST_Arbiter + BP_AIC_Arbiter + BP_Enemy_Arbiter —— 裁决者（守盾警戒/追杀/解卡，§11.4，调试自动破盾；开火带距离命中判定）
- *   4. ST_AuditorStub + BP_AIC_Auditor + BP_Enemy_Auditor —— 审计官移动测试桩（§九，索敌待机/追击/攻击/解卡）
- *   5. BP_Drone + BP_SwarmHive —— 蜂群（DroneClass 赋值 + 无人机可见网格体，§七）
- *   6. BS_Sentinel_Patrol / BS_Predator_Prowl / BS_Arbiter_Plod / BS_Auditor_Stride —— 程序生成"纯走"混合空间（§十四 步态差异化），
+ *   4. ST_Auditor + BP_AIC_Auditor + BP_Enemy_Auditor —— 审计官（§九：索敌待机/追击/攻击选型/解卡 + 力场/回舱/240s狂暴/勾取臂 AIC）
+ *   5. AM_Auditor_Punch / Backhand / AOE / Grab —— 审计官攻击蒙太奇 ×4（生效帧 UCyberAttackHitAnimNotify 结算，参数烘焙进通知实例）
+ *   6. BP_Drone + BP_SwarmHive —— 蜂群（DroneClass 赋值 + 无人机可见网格体，§七）
+ *   7. BS_Sentinel_Patrol / BS_Predator_Prowl / BS_Arbiter_Plod / BS_Auditor_Stride —— 程序生成"纯走"混合空间（§十四 步态差异化），
  *      四怪怪壳统一切单节点模式由 AIC Tick 驱动（ABP_Unarmed 对 AI Pawn 不产步行姿态，实机发现后弃用，正式 AnimBP 到位后由模型侧接管）
+ *   8. ST_Glitch + BP_AIC_Glitch + BP_Enemy_Glitch —— 故障体（C 区最深处：随机漫游/追击/乱拳/解卡，敌我不分
+ *      bTargetOtherEnemies——可攻击玩家也可攻击其他怪，怪对怪伤害走 TryReceiveHit 真实结算）+ BS_Glitch_Stagger
  */
 /**
  * 单怪灰盒表现包（步态差异化）：跑动混合空间 + 播放速率 + 主行动/受击/死亡动画。
@@ -27,6 +30,15 @@ struct FMonsterVisuals
 	TObjectPtr<class UAnimSequence> PrimaryActionAnim;
 	TObjectPtr<class UAnimSequence> HitReactAnim;
 	TObjectPtr<class UAnimSequence> DeathAnim;
+};
+
+/** 审计官攻击蒙太奇四件套（BuildEnemyAIC 烘焙进 AIC CDO） */
+struct FAuditorMontageSet
+{
+	class UAnimMontage* Punch = nullptr;
+	class UAnimMontage* Backhand = nullptr;
+	class UAnimMontage* Aoe = nullptr;
+	class UAnimMontage* Grab = nullptr;
 };
 
 UCLASS()
@@ -49,15 +61,27 @@ private:
 	/** 建 ST_Arbiter 资产（守盾警戒/追杀/解卡，§11.4：盾不破不追、追杀离家 30m 折返） */
 	class UStateTree* BuildArbiterStateTree();
 
-	/** 建 ST_AuditorStub 资产（索敌待机/追击/解卡——测试审计官感知→移动链路的最小行为壳） */
-	class UStateTree* BuildAuditorStubStateTree();
+	/** 建 ST_Auditor 资产（索敌待机/追击/攻击选型/解卡——审计官完整行为，攻击由 AuditorAttackTask 按距离+冷却选蒙太奇） */
+	class UStateTree* BuildAuditorStateTree();
+
+	/** 建 ST_Glitch 资产（随机漫游/追击/乱拳/解卡——故障体：敌我不分+行为随机，漫游 leash 20m 守最深处） */
+	class UStateTree* BuildGlitchStateTree();
+
+	/**
+	 * 建审计官攻击蒙太奇：整段动画铺进 DefaultSlot 单节区，在 NotifyTime（攻击生效帧）挂
+	 * UCyberAttackHitAnimNotify（命中结算参数烘焙进通知实例，编辑器可调）。幂等重建。
+	 */
+	class UAnimMontage* BuildAttackMontage(const FString& AssetName, class UAnimSequence* Anim, float NotifyTime, float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab);
 
 	/**
 	 * 建怪物 AIC 蓝图（ACyberEnemyAIController 子类，指定 StateTree 资产 + 战斗底座 + 灰盒表现包）。
-	 * Health 烘焙 AIC 血量（哨兵3/掠食者2/裁决者5/审计官4）；bDebugAutoTakeHit = 玩家贴近自动挨刀测试旗。
+	 * Health 烘焙 AIC 血量（玩家百血百盾基准：普通哨兵80/掠食者50，小BOSS裁决者150，终局大BOSS审计官350）；bDebugAutoTakeHit = 玩家贴近自动挨刀测试旗（DebugHitDamage 默认 25）。
 	 * Visuals.LocomotionBlendSpace 非空时 AIC Tick 按速度驱动单节点混合；为空则不驱动（哨兵走 ABP）。
+	 * ParentAICClass 缺省 = ACyberEnemyAIController；审计官传 ACyberAuditorAIController（力场/回舱/勾取臂/240s 狂暴），
+	 * Montages 同时烘焙进其 CDO（注意：换父类须先删旧 BP_AIC 资产再跑，GetOrCreateBlueprint 不改已有 BP 的父类）。
+	 * bTargetOtherEnemies = 敌我不分（故障体 true：感知把其他活怪也当目标）。
 	 */
-	class UBlueprint* BuildEnemyAIC(const FString& AssetName, class UStateTree* InStateTree, bool bDebugAutoBreakShield, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals);
+	class UBlueprint* BuildEnemyAIC(const FString& AssetName, class UStateTree* InStateTree, bool bDebugAutoBreakShield, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals, class UClass* ParentAICClass = nullptr, const FAuditorMontageSet& Montages = FAuditorMontageSet(), bool bTargetOtherEnemies = false);
 
 	/**
 	 * 建怪壳蓝图（BP_BaseEnemy 子类 + AntiStuck 组件 + 可选 PatrolRoute + 指定 AIC + 烘焙 Manny 网格体）。

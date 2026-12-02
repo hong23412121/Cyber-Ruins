@@ -7,6 +7,7 @@
 
 class UAIPerceptionComponent;
 class UAnimSequence;
+class UAnimationAsset;
 class UBlendSpace;
 class UAnimSingleNodeInstance;
 class UStateTree;
@@ -57,13 +58,17 @@ public:
 	UPROPERTY(BlueprintReadWrite, Category = "AI")
 	bool bShieldBroken = false;
 
+	/** 敌我不分（故障体专用）：感知把其他活怪也当目标——普通怪保持只认玩家（方案 §11 集成约束的故障体例外） */
+	UPROPERTY(EditAnywhere, Category = "AI")
+	bool bTargetOtherEnemies = false;
+
 	/** 测试用：守盾警戒时玩家持续贴近开火将自动破盾（真破盾事件由 Gameplay 层接手后置 false） */
 	UPROPERTY(EditAnywhere, Category = "AI|Debug")
 	bool bDebugAutoBreakShield = false;
 
-	/** 血量（AI 灰盒最小实现，资产按怪覆盖：哨兵3/掠食者2/裁决者5/审计官4；正式 Gameplay 血量接入后迁移对接） */
+	/** 血量（资产按怪烘焙，玩家基准 100 血+100 盾：普通哨兵80/掠食者50，小BOSS裁决者150，终局大BOSS审计官350；正式 Gameplay 血量接入后迁移对接） */
 	UPROPERTY(EditAnywhere, Category = "AI|战斗")
-	float Health = 3.f;
+	float Health = 80.f;
 
 	/** 是否已死亡（死亡后感知回调/步态驱动全停，StateTree 已 StopLogic） */
 	UPROPERTY(BlueprintReadOnly, Category = "AI|战斗")
@@ -73,9 +78,13 @@ public:
 	UPROPERTY(BlueprintReadOnly, Category = "AI|战斗")
 	float LastAttackTime = -1000.f;
 
-	/** 测试用：玩家贴近 250cm 内自动每 1.5s 挨 1 刀（玩家侧攻击就绪前验证受击→死亡链路；就绪后关） */
+	/** 测试用：玩家贴近 250cm 内自动每 1.5s 挨一刀（伤害见 DebugHitDamage；玩家侧攻击就绪后关） */
 	UPROPERTY(EditAnywhere, Category = "AI|Debug")
 	bool bDebugAutoTakeHit = false;
+
+	/** 调试挨刀单次伤害（默认 25：哨兵 80 血 = 4 刀死，约 6 秒看完整受击→死亡链路） */
+	UPROPERTY(EditAnywhere, Category = "AI|Debug")
+	int32 DebugHitDamage = 25;
 
 	/** 冻结行为（过场动画/教学暂停）：StateTree 暂停（保留状态）+ 停止移动 */
 	UFUNCTION(BlueprintCallable, Category = "AI")
@@ -97,9 +106,15 @@ public:
 	UFUNCTION(BlueprintPure, Category = "表现")
 	bool IsActionPlaying() const { return ActionRemaining > 0.f; }
 
-	/** 距离击中判定（玩家侧攻击时调）：攻击者距本怪 HitRange 内才算命中——扣血、播受击；血量归零转死亡。返回是否命中 */
+	/** 距离击中判定（玩家侧攻击时调）：攻击者距本怪 HitRange 内才算命中——扣血、播受击；血量归零转死亡。返回是否命中（派生类可改写：审计官力场期伤害转击退） */
 	UFUNCTION(BlueprintCallable, Category = "AI|战斗")
-	bool TryReceiveHit(AActor* Attacker, float HitRange = 250.f, int32 Damage = 1);
+	virtual bool TryReceiveHit(AActor* Attacker, float HitRange = 250.f, int32 Damage = 1);
+
+	/**
+	 * 攻击生效帧结算（蒙太奇 UCyberAttackHitAnimNotify 回调）：对当前目标按距离判定，
+	 * 命中只打日志（玩家侧接伤害）。派生类可改写：审计官勾取臂命中 → 偷取钩子。
+	 */
+	virtual void HandleAttackHit(float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab);
 
 	/** 灰盒步态：单节点跑动混合空间（空 = 网格走 ABP 路线，本类不做动画驱动） */
 	UPROPERTY(EditAnywhere, Category = "表现")
@@ -125,6 +140,13 @@ protected:
 	UPROPERTY(VisibleAnywhere, Category = "AI")
 	TObjectPtr<UStateTreeAIComponent> StateTreeComp;
 
+protected:
+	/** 死亡收尾：停行为/停移动/播死亡动画冻末帧，留尸 CorpseLifespanSeconds 秒后销毁（派生类可扩展：审计官死亡广播掉落/开 E8） */
+	virtual void Die();
+
+	/** 一次性播放动画/蒙太奇（单节点模式）：非循环播完 Tick 自动恢复跑动混合；上一发没播完则跳过（审计官攻击蒙太奇共用此通路） */
+	void PlayOneShot(UAnimationAsset* Anim);
+
 private:
 	/** 感知回调：写目标状态 + 向 StateTree 发事件（Seen 带目标载荷，Lost 清状态） */
 	UFUNCTION()
@@ -140,9 +162,6 @@ private:
 	/** 扣血并处理后果（受击动画 / 死亡），供 TryReceiveHit 与调试通路共用 */
 	void ApplyHit(int32 Damage);
 
-	/** 死亡收尾：停行为/停移动/播死亡动画冻末帧，留尸 CorpseLifespanSeconds 秒后销毁 */
-	void Die();
-
 	/** 尸体留存时长(s)：死亡动画播完后冻末帧躺这段时间再销毁（灰盒不做淡出） */
 	static constexpr float CorpseLifespanSeconds = 5.f;
 
@@ -154,5 +173,4 @@ private:
 
 	USkeletalMeshComponent* GetEnemyMesh() const;
 	UAnimSingleNodeInstance* GetSingleNodeAnim() const;
-	void PlayOneShot(UAnimSequence* Anim);
 };

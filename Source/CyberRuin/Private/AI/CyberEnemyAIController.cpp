@@ -2,6 +2,7 @@
 
 #include "Animation/AnimSingleNodeInstance.h"
 #include "Animation/AnimSequence.h"
+#include "Animation/AnimationAsset.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StateTreeAIComponent.h"
 #include "Engine/World.h"
@@ -93,12 +94,23 @@ void ACyberEnemyAIController::HandleTargetPerceptionUpdated(AActor* Actor, FAISt
 		return;
 	}
 
-	// 敌我过滤（方案 §11 集成约束）：怪只把玩家当目标，怪与怪互不触发追击/绕后，
-	// 否则哨兵会去追掠食者、掠食者绕到哨兵背后——测试关卡多怪同屏时尤其致命
+	// 敌我过滤（方案 §11 集成约束）：普通怪只把玩家当目标，怪与怪互不触发追击/绕后，
+	// 否则哨兵会去追掠食者、掠食者绕到哨兵背后——测试关卡多怪同屏时尤其致命。
+	// 例外：故障体 bTargetOtherEnemies = 敌我不分——其他活怪（含故障体同伴）也是有效目标
 	const APawn* SensedPawn = Cast<APawn>(Actor);
-	if (!SensedPawn || !SensedPawn->IsPlayerControlled())
+	if (!SensedPawn)
 	{
 		return;
+	}
+	if (!SensedPawn->IsPlayerControlled())
+	{
+		const ACyberEnemyAIController* SensedAIC = Cast<ACyberEnemyAIController>(SensedPawn->GetController());
+		const bool bValidMonsterTarget = bTargetOtherEnemies && SensedAIC && !SensedAIC->bDead
+			&& SensedPawn != GetPawn();
+		if (!bValidMonsterTarget)
+		{
+			return;
+		}
 	}
 
 	CurrentTarget = Actor;
@@ -176,7 +188,27 @@ void ACyberEnemyAIController::Tick(float DeltaSeconds)
 		return;
 	}
 
-	// 调试自动挨刀（受击链路测试通路，玩家侧攻击就绪后关旗）：玩家贴近 250cm 内每 1.5s 挨 1 刀
+	// 目标已死清理（故障体敌我不分引入的通路）：怪目标被击杀后尸体仍可见，
+	// 感知刺激不翻转、不会发丢失事件——主动判死：目标是已死怪 → 清空 + 发 EnemyLost
+	// （追击/攻击态据此折回漫游，不会对着尸体永续挥拳）
+	if (CurrentTarget != nullptr)
+	{
+		const APawn* TargetPawn = Cast<APawn>(CurrentTarget.Get());
+		const ACyberEnemyAIController* TargetAIC = TargetPawn ? Cast<ACyberEnemyAIController>(TargetPawn->GetController()) : nullptr;
+		if (TargetAIC && TargetAIC->bDead)
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Perception] %s 的目标 %s 已死亡，视为丢失"),
+				*GetNameSafe(GetPawn()), *GetNameSafe(CurrentTarget.Get()));
+			CurrentTarget = nullptr;
+			bCanSeeTarget = false;
+			if (StateTreeComp)
+			{
+				StateTreeComp->SendStateTreeEvent(FCyberRuinNativeTags::Get().EnemyLost, FConstStructView(), TEXT("TargetDead"));
+			}
+		}
+	}
+
+	// 调试自动挨刀（受击链路测试通路，玩家侧攻击就绪后关旗）：玩家贴近 250cm 内每 1.5s 挨一刀（DebugHitDamage）
 	if (bDebugAutoTakeHit)
 	{
 		UWorld* World = GetWorld();
@@ -188,7 +220,7 @@ void ACyberEnemyAIController::Tick(float DeltaSeconds)
 			if (DebugHitTimer <= 0.f)
 			{
 				DebugHitTimer = 1.5f;
-				TryReceiveHit(PlayerPawn, 250.f, 1);
+				TryReceiveHit(PlayerPawn, 250.f, DebugHitDamage);
 			}
 		}
 		else
@@ -255,9 +287,10 @@ UAnimSingleNodeInstance* ACyberEnemyAIController::GetSingleNodeAnim() const
 	return EnemyMesh ? Cast<UAnimSingleNodeInstance>(EnemyMesh->GetAnimInstance()) : nullptr;
 }
 
-void ACyberEnemyAIController::PlayOneShot(UAnimSequence* Anim)
+void ACyberEnemyAIController::PlayOneShot(UAnimationAsset* Anim)
 {
-	// 只对单节点步态的怪生效（哨兵走 ABP，不在此播灰盒动作）；动作未接或上一发没播完则跳过
+	// 只对单节点步态的怪生效（哨兵走 ABP，不在此播灰盒动作）；动作未接或上一发没播完则跳过。
+	// 传蒙太奇时引擎走原生 Montage_Play 分支（单节点实例自带蒙太奇预览槽），生效帧通知照常触发
 	UAnimSingleNodeInstance* SingleNode = GetSingleNodeAnim();
 	if (!SingleNode || !Anim || !LocomotionBlendSpace || ActionRemaining > 0.f)
 	{
@@ -267,6 +300,30 @@ void ACyberEnemyAIController::PlayOneShot(UAnimSequence* Anim)
 	SingleNode->SetAnimationAsset(Anim, false, 1.f);
 	SingleNode->SetPlaying(true);
 	ActionRemaining = Anim->GetPlayLength() + 0.05f;
+}
+
+void ACyberEnemyAIController::HandleAttackHit(float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab)
+{
+	// 攻击生效帧结算（蒙太奇通知回调）：对当前目标按距离判定，命中只打日志（玩家侧接伤害）
+	AActor* Target = CurrentTarget.Get();
+	if (!Target || !GetPawn())
+	{
+		UE_LOG(LogTemp, Display, TEXT("[Attack] %s 出招生效帧无目标，落空"), *GetNameSafe(GetPawn()));
+		return;
+	}
+
+	const float Dist = FVector::Dist2D(GetPawn()->GetActorLocation(), Target->GetActorLocation());
+	const float Range = bIsAOE ? AoeRadius : HitRange;
+	if (Dist <= Range)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 攻击命中 %s（距离 %.0f ≤ %.0f%s）造成 %d 点伤害 → 待玩家侧接伤害"),
+			*GetNameSafe(GetPawn()), *GetNameSafe(Target), Dist, Range, bIsAOE ? TEXT("，AOE") : TEXT(""), Damage);
+	}
+	else
+	{
+		UE_LOG(LogTemp, Display, TEXT("[Attack] %s 攻击落空（%s 在 %.0fcm，超出命中距离 %.0f）"),
+			*GetNameSafe(GetPawn()), *GetNameSafe(Target), Dist, Range);
+	}
 }
 
 bool ACyberEnemyAIController::TryReceiveHit(AActor* Attacker, float HitRange, int32 Damage)

@@ -29,6 +29,10 @@ struct CYBERRUIN_API FStateTreeArbiterGuardTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float FireHitRange = 1000.f;
 
+	/** 单发伤害（对玩家）：玩家基准 100 血 + 100 盾——远程压制 10/发 @1s */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	int32 FireDamage = 10;
+
 	/** 调试：持续可见多少秒自动破盾（真破盾事件由 Gameplay 层接手后可关） */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float DebugBreakSeconds = 6.f;

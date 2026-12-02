@@ -191,8 +191,8 @@ EStateTreeRunStatus FStateTreePredatorBackstabTask::Tick(FStateTreeExecutionCont
 	if (bInRange && bBehind)
 	{
 		// 大伤害结算由 Gameplay 层挂钩（BPI_Damageable），测试期打日志 + 灰盒背刺动画
-		UE_LOG(LogTemp, Warning, TEXT("[掠食者] %s 背刺命中 %s！距离 %.0fcm"),
-			*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Distance);
+		UE_LOG(LogTemp, Warning, TEXT("[掠食者] %s 背刺命中 %s！距离 %.0fcm，造成 %d 点伤害 → 待玩家侧接伤害"),
+			*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Distance, InstanceData.Damage);
 		EnemyAIC->PlayPrimaryAction();
 		return EStateTreeRunStatus::Succeeded;
 	}

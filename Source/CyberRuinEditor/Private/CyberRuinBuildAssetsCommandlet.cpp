@@ -1,16 +1,22 @@
 #include "CyberRuinBuildAssetsCommandlet.h"
 
 #include "AI/AntiStuckComponent.h"
+#include "AI/CyberAttackHitAnimNotify.h"
+#include "AI/CyberAuditorAIController.h"
 #include "AI/CyberEnemyAIController.h"
 #include "AI/PatrolRouteComponent.h"
 #include "AI/StateTreeArbiterTasks.h"
+#include "AI/StateTreeAuditorTasks.h"
 #include "AI/StateTreeEnemyConditions.h"
 #include "AI/StateTreeEnemyEvents.h"
+#include "AI/StateTreeGlitchTasks.h"
 #include "AI/StateTreePredatorTasks.h"
 #include "AI/StateTreeSentinelTasks.h"
 #include "AI/SwarmDrone.h"
 #include "AI/SwarmHive.h"
+#include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
+#include "Animation/AnimTypes.h"
 #include "Animation/BlendSpace1D.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StateTreeAIComponent.h"
@@ -192,7 +198,7 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildSentinelStateTree()
 
 	// 状态 4：近战挥击（贴身出招：距离命中判定 + 攻击动画，播完回追击；冷却内不进）
 	UStateTreeState& Attack = Root.AddChildState(TEXT("攻击"));
-	Attack.AddTask<FStateTreeMeleeAttackTask>();  // HitRange 220 / StrikeDelay 0.35
+	Attack.AddTask<FStateTreeMeleeAttackTask>().GetInstanceData().Damage = 12;  // 哨兵 12/刀（玩家百血百盾基准）
 
 	// ---------- 转换（卡死最高优先，每状态一条） ----------
 	AddStuckTransitions(Patrol, Unstick);
@@ -242,7 +248,7 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildPredatorStateTree()
 
 	// 状态 3：贴身背刺（从绕后点直冲目标，贴近后判背后 90° 扇形）
 	UStateTreeState& Backstab = Root.AddChildState(TEXT("贴身背刺"));
-	Backstab.AddTask<FStateTreePredatorBackstabTask>();
+	Backstab.AddTask<FStateTreePredatorBackstabTask>().GetInstanceData().Damage = 35;  // 刺客大伤害，3 次破盾（玩家百血百盾基准）
 
 	// 状态 4：被发现游走（环玩家游走 3 秒后撤离）
 	UStateTreeState& Spotted = Root.AddChildState(TEXT("被发现游走"));
@@ -303,7 +309,7 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildArbiterStateTree()
 
 	// 状态 1：守盾警戒（站岗面朝目标开火，盾不破永远不追；离岗超距走回）
 	UStateTreeState& Guard = Root.AddChildState(TEXT("守盾警戒"));
-	Guard.AddTask<FStateTreeArbiterGuardTask>();
+	Guard.AddTask<FStateTreeArbiterGuardTask>().GetInstanceData().FireDamage = 10;  // 小BOSS远程压制 10/发 @1s（玩家百血百盾基准）
 
 	// 状态 2：追杀（破盾后才进得来，复用哨兵追击任务）
 	UStateTreeState& Chase = Root.AddChildState(TEXT("追杀"));
@@ -336,12 +342,12 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildArbiterStateTree()
 	return CompileStateTree(StateTree, TEXT("ST_Arbiter"));
 }
 
-UStateTree* UCyberRuinBuildAssetsCommandlet::BuildAuditorStubStateTree()
+UStateTree* UCyberRuinBuildAssetsCommandlet::BuildAuditorStateTree()
 {
-	UStateTree* StateTree = CreateStateTree(TEXT("/Game/XuTang/ST_AuditorStub"), TEXT("ST_AuditorStub"));
+	UStateTree* StateTree = CreateStateTree(TEXT("/Game/XuTang/ST_Auditor"), TEXT("ST_Auditor"));
 	UStateTreeEditorData* EditorData = Cast<UStateTreeEditorData>(StateTree->EditorData.Get());
 
-	// ---------- 状态机结构（§九 审计官移动测试桩：索敌待机/追击/解卡） ----------
+	// ---------- 状态机结构（§九 审计官：索敌待机/追击/攻击选型/解卡） ----------
 	UStateTreeState& Root = EditorData->AddRootState();
 
 	// 状态 1：索敌待机（原地站着，看见玩家就走）
@@ -356,9 +362,9 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildAuditorStubStateTree()
 	UStateTreeState& Unstick = Root.AddChildState(TEXT("解卡"));
 	Unstick.AddTask<FStateTreeWarpUnstuckTask>().GetInstanceData().SearchRadius = 100.f;
 
-	// 状态 4：近战挥击（同哨兵：贴身出招 + 距离命中判定）
+	// 状态 4：攻击选型（距离+冷却选 拳击/反手/AOE/勾取臂 → 蒙太奇生效帧结算，收招回追击）
 	UStateTreeState& Attack = Root.AddChildState(TEXT("攻击"));
-	Attack.AddTask<FStateTreeMeleeAttackTask>();
+	Attack.AddTask<FStateTreeAuditorAttackTask>();
 
 	// ---------- 转换 ----------
 	AddStuckTransitions(Chase, Unstick);
@@ -372,10 +378,11 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildAuditorStubStateTree()
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Idle);
 
-	// 追击 → 攻击：目标进攻击距离且冷却就绪（同哨兵双条件）
+	// 追击 → 攻击：目标进攻击距离（AOE 最远 320）且通用冷却就绪（1.8s = 拳击节拍；
+	// 选型冷却在任务内按类型判，全类型未就绪任务 Failed 兜回追击）
 	FStateTreeTransition& Strike = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Attack);
 	Strike.Priority = EStateTreeTransitionPriority::Medium;
-	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 200.f;
+	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 320.f;
 	Strike.AddConditionWithOuter<FStateTreeAttackReadyCondition>(&Chase).GetInstanceData().Cooldown = 1.8f;
 
 	// 攻击 → 追击：收招继续追；目标丢失回索敌待机
@@ -385,7 +392,64 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildAuditorStubStateTree()
 	// 解卡 → 回索敌待机
 	Unstick.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Idle);
 
-	return CompileStateTree(StateTree, TEXT("ST_AuditorStub"));
+	return CompileStateTree(StateTree, TEXT("ST_Auditor"));
+}
+
+UStateTree* UCyberRuinBuildAssetsCommandlet::BuildGlitchStateTree()
+{
+	UStateTree* StateTree = CreateStateTree(TEXT("/Game/XuTang/ST_Glitch"), TEXT("ST_Glitch"));
+	UStateTreeEditorData* EditorData = Cast<UStateTreeEditorData>(StateTree->EditorData.Get());
+
+	// ---------- 状态机结构（故障体：随机漫游/追击/乱拳/解卡——敌我不分，行为随机） ----------
+	UStateTreeState& Root = EditorData->AddRootState();
+
+	// 状态 1：随机漫游（绕出生点环带随机点 + 随机发呆 + 随机方向扫描，三重随机永续游走）
+	UStateTreeState& Roam = Root.AddChildState(TEXT("随机漫游"));
+	Roam.AddTask<FStateTreeGlitchRoamTask>();
+
+	// 状态 2：追击（复用哨兵追击任务——读 AIC CurrentTarget，玩家/其他活怪都可能是目标）
+	UStateTreeState& Chase = Root.AddChildState(TEXT("追击"));
+	Chase.AddTask<FStateTreeChaseTargetTask>();
+
+	// 状态 3：乱拳（敌我不分伤害：目标是怪 → TryReceiveHit 真实结算；目标是玩家 → 打日志待 Gameplay 层）
+	UStateTreeState& Melee = Root.AddChildState(TEXT("乱拳"));
+	Melee.AddTask<FStateTreeGlitchMeleeTask>().GetInstanceData().Damage = 15;  // 故障体乱拳 15/拳（占位值，待数值定稿确认）
+
+	// 状态 4：解卡（挪窝）
+	UStateTreeState& Unstick = Root.AddChildState(TEXT("解卡"));
+	Unstick.AddTask<FStateTreeWarpUnstuckTask>().GetInstanceData().SearchRadius = 150.f;
+
+	// ---------- 转换 ----------
+	AddStuckTransitions(Roam, Unstick);
+	AddStuckTransitions(Chase, Unstick);
+	AddStuckTransitions(Melee, Unstick);
+	AddStuckTransitions(Unstick, Unstick);
+
+	// 随机漫游 → 追击：看见目标事件 + 随机放行（35% 概率瞥一眼不理会——"行为更随机"的核心开关）
+	FStateTreeTransition& Engage = Roam.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
+	Engage.AddConditionWithOuter<FStateTreeRandomChanceCondition>(&Roam).GetInstanceData().Chance = 0.65f;
+
+	// 追击 → 随机漫游：目标丢失（含"目标已死"主动清理发的 EnemyLost）/ 兜底 / 离家过远（最深处守区 leash 20m）
+	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Roam);
+	Chase.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
+	FStateTreeTransition& LeashTrans = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Roam);
+	LeashTrans.Priority = EStateTreeTransitionPriority::Medium;
+	LeashTrans.AddConditionWithOuter<FStateTreeIsFarFromHomeCondition>(&Chase).GetInstanceData().MaxDistance = 2000.f;
+
+	// 追击 → 乱拳：目标进攻击距离且冷却就绪（双条件，冷却内留在追击态绕位走）
+	FStateTreeTransition& Strike = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Melee);
+	Strike.Priority = EStateTreeTransitionPriority::Medium;
+	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 200.f;
+	Strike.AddConditionWithOuter<FStateTreeAttackReadyCondition>(&Chase).GetInstanceData().Cooldown = 1.8f;
+
+	// 乱拳 → 追击：收招继续追；目标丢失回随机漫游
+	Melee.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Chase);
+	Melee.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Roam);
+
+	// 解卡 → 回随机漫游
+	Unstick.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
+
+	return CompileStateTree(StateTree, TEXT("ST_Glitch"));
 }
 
 UAnimSequence* UCyberRuinBuildAssetsCommandlet::LoadMannequinAnim(const FString& AssetPath)
@@ -456,10 +520,78 @@ UBlendSpace1D* UCyberRuinBuildAssetsCommandlet::BuildWalkOnlyBlendSpace(const FS
 	return BlendSpace;
 }
 
-UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetName, UStateTree* InStateTree, bool bDebugAutoBreakShield, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals)
+UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString& AssetName, UAnimSequence* Anim, float NotifyTime, float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab)
+{
+	if (!Anim)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败：动画缺失"), *AssetName);
+		return nullptr;
+	}
+
+	USkeletalMesh* MannyMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
+	if (!MannyMesh || !MannyMesh->GetSkeleton())
+	{
+		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败：缺 SKM_Manny_Simple 骨架"), *AssetName);
+		return nullptr;
+	}
+
+	UAnimMontage* Montage = GetOrCreateAsset<UAnimMontage>(FString::Printf(TEXT("/Game/XuTang/%s"), *AssetName), *AssetName);
+	if (!Montage)
+	{
+		return nullptr;
+	}
+
+	// 幂等重建：清空旧槽轨/节区/通知，再按本参数重铺
+	Montage->SlotAnimTracks.Empty();
+	Montage->CompositeSections.Empty();
+	Montage->Notifies.Empty();
+	Montage->SetSkeleton(MannyMesh->GetSkeleton());
+
+	// 单槽单段：整段动画铺进 DefaultSlot（单节点实例的蒙太奇分支按首槽名走预览槽）
+	FSlotAnimationTrack& Track = Montage->AddSlot(TEXT("DefaultSlot"));
+	FAnimSegment& Segment = Track.AnimTrack.AnimSegments.AddDefaulted_GetRef();
+	Segment.SetAnimReference(Anim);
+	Segment.StartPos = 0.f;
+	Segment.AnimStartTime = 0.f;
+	Segment.AnimEndTime = Anim->GetPlayLength();
+	Segment.AnimPlayRate = 1.f;
+	Segment.LoopingCount = 1;
+
+	// 默认节区（单节区不循环）
+	FCompositeSection& Section = Montage->CompositeSections.AddDefaulted_GetRef();
+	Section.SectionName = TEXT("Default");
+	Section.NextSectionName = NAME_None;
+
+	// 攻击生效帧通知：命中结算参数烘焙进通知实例（每个攻击一份，编辑器里可调）
+	FAnimNotifyEvent& NotifyEvent = Montage->Notifies.AddDefaulted_GetRef();
+	NotifyEvent.NotifyName = TEXT("AttackHit");
+	UCyberAttackHitAnimNotify* HitNotify = NewObject<UCyberAttackHitAnimNotify>(Montage, NAME_None, RF_Transactional);
+	HitNotify->HitRange = HitRange;
+	HitNotify->Damage = Damage;
+	HitNotify->bIsAOE = bIsAOE;
+	HitNotify->AoeRadius = AoeRadius;
+	HitNotify->bIsGrab = bIsGrab;
+	NotifyEvent.Notify = HitNotify;
+	NotifyEvent.Duration = 0.f;
+	NotifyEvent.SetTime(NotifyTime, EAnimLinkMethod::Absolute);
+
+	Montage->SortNotifies();
+	// CalculateSequenceLength 只返回计算值不落盘，须 SetCompositeLength 存回（引擎 PostLoad 同款流程），否则 GetPlayLength=0
+	Montage->SetCompositeLength(Montage->CalculateSequenceLength());
+	// 单节点切换要脆不要糊：混合入/出归零（默认 0.25s 混入会把开头淡成空姿势）
+	Montage->BlendIn = FAlphaBlend();
+	Montage->BlendOut = FAlphaBlend();
+
+	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] %s 建成：全长 %.2fs，生效帧 %.2fs（%s，命中 %.0fcm，伤害 %d）"),
+		*AssetName, Montage->GetPlayLength(), NotifyEvent.GetTriggerTime(),
+		bIsGrab ? TEXT("勾取臂") : (bIsAOE ? TEXT("AOE") : TEXT("近战")), HitRange, Damage);
+	return Montage;
+}
+
+UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetName, UStateTree* InStateTree, bool bDebugAutoBreakShield, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals, UClass* ParentAICClass, const FAuditorMontageSet& Montages, bool bTargetOtherEnemies)
 {
 	UBlueprint* AICBlueprint = GetOrCreateBlueprint(
-		ACyberEnemyAIController::StaticClass(), FString::Printf(TEXT("/Game/XuTang/%s"), *AssetName), *AssetName);
+		ParentAICClass ? ParentAICClass : ACyberEnemyAIController::StaticClass(), FString::Printf(TEXT("/Game/XuTang/%s"), *AssetName), *AssetName);
 	if (!AICBlueprint)
 	{
 		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败"), *AssetName);
@@ -473,11 +605,21 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetN
 		AICCDO->bDebugAutoBreakShield = bDebugAutoBreakShield;
 		AICCDO->Health = Health;
 		AICCDO->bDebugAutoTakeHit = bDebugAutoTakeHit;
+		AICCDO->bTargetOtherEnemies = bTargetOtherEnemies;
 		AICCDO->LocomotionBlendSpace = Visuals.LocomotionBlendSpace;
 		AICCDO->LocomotionPlayRate = Visuals.LocomotionPlayRate;
 		AICCDO->PrimaryActionAnim = Visuals.PrimaryActionAnim;
 		AICCDO->HitReactAnim = Visuals.HitReactAnim;
 		AICCDO->DeathAnim = Visuals.DeathAnim;
+
+		// 审计官战斗底座：攻击蒙太奇四件套（生效帧通知结算）
+		if (ACyberAuditorAIController* AuditorCDO = Cast<ACyberAuditorAIController>(AICCDO))
+		{
+			AuditorCDO->PunchMontage = Montages.Punch;
+			AuditorCDO->BackhandMontage = Montages.Backhand;
+			AuditorCDO->AoeMontage = Montages.Aoe;
+			AuditorCDO->GrabMontage = Montages.Grab;
+		}
 	}
 	FKismetEditorUtilities::CompileBlueprint(AICBlueprint);
 	return AICBlueprint;
@@ -671,7 +813,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	SentinelVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
 	SentinelVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
 	// 哨兵默认开受击测试旗：PIE 走近它 250cm 即自动挨刀，无玩家侧攻击代码也能验收 受击→死亡→留尸→销毁 全链路（玩家侧就绪后关）
-	UBlueprint* SentinelAIC = BuildEnemyAIC(TEXT("BP_AIC_Sentinel"), SentinelTree, false, 3.f, true, SentinelVisuals);
+	UBlueprint* SentinelAIC = BuildEnemyAIC(TEXT("BP_AIC_Sentinel"), SentinelTree, false, 80.f, true, SentinelVisuals);
 	if (!SentinelAIC || !SaveAsset(SentinelAIC))
 	{
 		return 1;
@@ -700,7 +842,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	PredatorVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01"));
 	PredatorVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
 	PredatorVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
-	UBlueprint* PredatorAIC = BuildEnemyAIC(TEXT("BP_AIC_Predator"), PredatorTree, false, 2.f, false, PredatorVisuals);
+	UBlueprint* PredatorAIC = BuildEnemyAIC(TEXT("BP_AIC_Predator"), PredatorTree, false, 50.f, false, PredatorVisuals);
 	if (!PredatorAIC || !SaveAsset(PredatorAIC))
 	{
 		return 1;
@@ -730,7 +872,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	ArbiterVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_02"));
 	ArbiterVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
 	ArbiterVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
-	UBlueprint* ArbiterAIC = BuildEnemyAIC(TEXT("BP_AIC_Arbiter"), ArbiterTree, true, 5.f, false, ArbiterVisuals);
+	UBlueprint* ArbiterAIC = BuildEnemyAIC(TEXT("BP_AIC_Arbiter"), ArbiterTree, true, 150.f, false, ArbiterVisuals);
 	if (!ArbiterAIC || !SaveAsset(ArbiterAIC))
 	{
 		return 1;
@@ -741,13 +883,13 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 		return 1;
 	}
 
-	// ---------- 审计官（移动测试桩） ----------
-	UStateTree* AuditorTree = BuildAuditorStubStateTree();
+	// ---------- 审计官（终局大 BOSS：力场/勾取臂/贿赂/240s 狂暴 + 攻击选型蒙太奇） ----------
+	UStateTree* AuditorTree = BuildAuditorStateTree();
 	if (!AuditorTree || !SaveAsset(AuditorTree))
 	{
 		return 1;
 	}
-	// 灰盒表现：大步流走（纯走 500，播放 0.95）；测试桩无攻击行为，不接动作动画
+	// 灰盒表现：大步流走（纯走 500，播放 0.95）
 	UBlendSpace1D* StrideBS = BuildWalkOnlyBlendSpace(TEXT("BS_Auditor_Stride"), 500.f);
 	if (!StrideBS || !SaveAsset(StrideBS))
 	{
@@ -756,17 +898,70 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	FMonsterVisuals AuditorVisuals;
 	AuditorVisuals.LocomotionBlendSpace = StrideBS;
 	AuditorVisuals.LocomotionPlayRate = 0.95f;
-	// 桩行为加近战挥击（同哨兵，方便对照验收）：MM_Attack_01 出招 + 受击/死亡动画接线
-	AuditorVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01"));
+	// 力场碎表现用受击替身（HitReact 全家是叠加动画，单节点模式不可用，MM_Attack_03 替身沿用）
 	AuditorVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
 	AuditorVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
-	UBlueprint* AuditorAIC = BuildEnemyAIC(TEXT("BP_AIC_Auditor"), AuditorTree, false, 4.f, false, AuditorVisuals);
+
+	// 攻击蒙太奇 ×4（§九：拳击/反手=普通近战 20/刀，范围攻击=AOE，勾取臂=偷最贵遗物）：
+	// 灰盒映射现有小白人动画（正式动画到位后换蒙太奇内容即可，通知参数编辑器里可调）；
+	// 生效帧取动画打击点的近似比例（MM_Attack_01 的 0.35s 与哨兵 StrikeDelay 同源校准过）
+	UAnimSequence* PunchAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01"));
+	UAnimSequence* BackhandAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
+	UAnimSequence* AoeAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_ChargedAttack"));
+	UAnimSequence* GrabAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_02"));
+	UAnimMontage* PunchMontage = BuildAttackMontage(TEXT("AM_Auditor_Punch"), PunchAnim, 0.35f, 220.f, 20, false, 0.f, false);
+	UAnimMontage* BackhandMontage = BuildAttackMontage(TEXT("AM_Auditor_Backhand"), BackhandAnim, 0.4f * (BackhandAnim ? BackhandAnim->GetPlayLength() : 1.f), 240.f, 20, false, 0.f, false);
+	UAnimMontage* AoeMontage = BuildAttackMontage(TEXT("AM_Auditor_AOE"), AoeAnim, 0.55f * (AoeAnim ? AoeAnim->GetPlayLength() : 1.f), 0.f, 25, true, 320.f, false);
+	UAnimMontage* GrabMontage = BuildAttackMontage(TEXT("AM_Auditor_Grab"), GrabAnim, 0.45f * (GrabAnim ? GrabAnim->GetPlayLength() : 1.f), 260.f, 10, false, 0.f, true);
+	if (!PunchMontage || !BackhandMontage || !AoeMontage || !GrabMontage
+		|| !SaveAsset(PunchMontage) || !SaveAsset(BackhandMontage) || !SaveAsset(AoeMontage) || !SaveAsset(GrabMontage))
+	{
+		return 1;
+	}
+	FAuditorMontageSet AuditorMontages;
+	AuditorMontages.Punch = PunchMontage;
+	AuditorMontages.Backhand = BackhandMontage;
+	AuditorMontages.Aoe = AoeMontage;
+	AuditorMontages.Grab = GrabMontage;
+
+	// 审计官专属 AIC（ACyberAuditorAIController：力场/回舱/勾取臂/贿赂/240s 狂暴/死亡掉落钩子）
+	UBlueprint* AuditorAIC = BuildEnemyAIC(TEXT("BP_AIC_Auditor"), AuditorTree, false, 350.f, false, AuditorVisuals, ACyberAuditorAIController::StaticClass(), AuditorMontages);
 	if (!AuditorAIC || !SaveAsset(AuditorAIC))
 	{
 		return 1;
 	}
 	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 0.f, false, TEXT("Auditor"), FColor(220, 0, 255), 1.55f, StrideBS);
 	if (!AuditorPawn || !SaveAsset(AuditorPawn))
+	{
+		return 1;
+	}
+
+	// ---------- 故障体（C 区最深处：行为随机、敌我不分——可攻击玩家也可攻击其他怪） ----------
+	UStateTree* GlitchTree = BuildGlitchStateTree();
+	if (!GlitchTree || !SaveAsset(GlitchTree))
+	{
+		return 1;
+	}
+	// 灰盒表现：故障步态（纯走拉伸到 500，播放 0.75 减速显抽搐感）+ MM_Attack_01 当乱拳动作
+	UBlendSpace1D* StaggerBS = BuildWalkOnlyBlendSpace(TEXT("BS_Glitch_Stagger"), 500.f);
+	if (!StaggerBS || !SaveAsset(StaggerBS))
+	{
+		return 1;
+	}
+	FMonsterVisuals GlitchVisuals;
+	GlitchVisuals.LocomotionBlendSpace = StaggerBS;
+	GlitchVisuals.LocomotionPlayRate = 0.75f;
+	GlitchVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01"));
+	GlitchVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
+	GlitchVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
+	// 血量 60（玩家单发 20 = 3 发）为占位值，故障体不在 v2.4 定稿表内——待数值定稿后确认
+	UBlueprint* GlitchAIC = BuildEnemyAIC(TEXT("BP_AIC_Glitch"), GlitchTree, false, 60.f, false, GlitchVisuals, nullptr, FAuditorMontageSet(), true);
+	if (!GlitchAIC || !SaveAsset(GlitchAIC))
+	{
+		return 1;
+	}
+	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 0.f, false, TEXT("Glitch"), FColor(0, 255, 255), 0.9f, StaggerBS);
+	if (!GlitchPawn || !SaveAsset(GlitchPawn))
 	{
 		return 1;
 	}
@@ -783,6 +978,6 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 		return 1;
 	}
 
-	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] 完成：/Game/XuTang/ 下哨兵/掠食者/裁决者/审计官三件套 + BP_Drone + BP_SwarmHive"));
+	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] 完成：/Game/XuTang/ 下哨兵/掠食者/裁决者/审计官/故障体三件套 + 审计官攻击蒙太奇 ×4 + BP_Drone + BP_SwarmHive"));
 	return 0;
 }

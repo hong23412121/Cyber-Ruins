@@ -86,8 +86,8 @@ EStateTreeRunStatus FStateTreeArbiterGuardTask::Tick(FStateTreeExecutionContext&
 			// 距离命中判定（主角方距离击中判定的怪侧来源）：出膛瞬间超出 FireHitRange 即落空
 			if (Dist <= InstanceData.FireHitRange)
 			{
-				UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 开火命中 %s（距离 %.0f ≤ %.0f，盾未破不追击）→ 待玩家侧接伤害"),
-					*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.FireHitRange);
+				UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 开火命中 %s（距离 %.0f ≤ %.0f，盾未破不追击）造成 %d 点伤害 → 待玩家侧接伤害"),
+					*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.FireHitRange, InstanceData.FireDamage);
 			}
 			else
 			{
