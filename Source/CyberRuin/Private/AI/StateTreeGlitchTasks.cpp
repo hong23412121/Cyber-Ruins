@@ -1,5 +1,6 @@
 #include "AI/StateTreeGlitchTasks.h"
 
+#include "AI/CyberAIFunctionLibrary.h"
 #include "AI/CyberEnemyAIController.h"
 #include "AIController.h"
 #include "Engine/World.h"
@@ -9,14 +10,14 @@
 
 namespace
 {
-	bool IsMoveActive(AAIController* AI)
+	bool IsGlitchMoveActive(AAIController* AI)
 	{
 		return AI && AI->GetPathFollowingComponent()
 			&& AI->GetPathFollowingComponent()->GetStatus() == EPathFollowingStatus::Moving;
 	}
 
 	/** 环带随机点：绕 Origin 的 [Inner, Outer] 半径环带取随机朝向点 */
-	FVector RandomRingPoint(const FVector& Origin, float Inner, float Outer)
+	FVector RandomGlitchRingPoint(const FVector& Origin, float Inner, float Outer)
 	{
 		const float Angle = FMath::FRandRange(0.f, 2.f * PI);
 		const float Radius = FMath::FRandRange(Inner, Outer);
@@ -73,13 +74,13 @@ EStateTreeRunStatus FStateTreeGlitchRoamTask::Tick(FStateTreeExecutionContext& C
 			// 发呆结束：取下一个环带随机点出发
 			const ACyberEnemyAIController* EnemyAIC = Cast<ACyberEnemyAIController>(AI);
 			const FVector Origin = EnemyAIC ? EnemyAIC->HomeLocation : AI->GetPawn()->GetActorLocation();
-			const FVector Point = RandomRingPoint(Origin, InstanceData.RoamInnerRadius, InstanceData.RoamOuterRadius);
+			const FVector Point = RandomGlitchRingPoint(Origin, InstanceData.RoamInnerRadius, InstanceData.RoamOuterRadius);
 			AI->MoveToLocation(Point, 100.f, true, true, true);
 			InstanceData.LastRequestTime = World->GetTimeSeconds();
 			InstanceData.bIdling = false;
 		}
 	}
-	else if (!IsMoveActive(AI) && World->GetTimeSeconds() - InstanceData.LastRequestTime > 0.5f)
+	else if (!IsGlitchMoveActive(AI) && World->GetTimeSeconds() - InstanceData.LastRequestTime > 0.5f)
 	{
 		// 到点/走不通 → 随机发呆（时长/转向重新随机），坏点自愈
 		InstanceData.bIdling = true;
@@ -149,15 +150,17 @@ EStateTreeRunStatus FStateTreeGlitchMeleeTask::Tick(FStateTreeExecutionContext& 
 				UE_LOG(LogTemp, Warning, TEXT("[故障体] %s 乱拳%s怪 %s（伤害 %d）"),
 					*GetNameSafe(MyPawn), bLanded ? TEXT("命中") : TEXT("落空"), *GetNameSafe(Target), InstanceData.Damage);
 			}
-			else
+		else
+		{
+			// 目标是玩家：真实伤害（与其他怪一致，目标实现 BPI_Damageable 就真扣血）
+			const float Dist = FVector::Dist2D(MyPawn->GetActorLocation(), Target->GetActorLocation());
+			if (Dist <= InstanceData.HitRange)
 			{
-				// 目标是玩家：打日志（与其他怪一致，玩家侧受伤由 Gameplay 层接）
-				const float Dist = FVector::Dist2D(MyPawn->GetActorLocation(), Target->GetActorLocation());
-				if (Dist <= InstanceData.HitRange)
-				{
-					UE_LOG(LogTemp, Warning, TEXT("[故障体] %s 乱拳命中 %s（距离 %.0f ≤ %.0f）造成 %d 点伤害 → 待玩家侧接伤害"),
-						*GetNameSafe(MyPawn), *GetNameSafe(Target), Dist, InstanceData.HitRange, InstanceData.Damage);
-				}
+				const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Target, InstanceData.Damage, MyPawn);
+				UE_LOG(LogTemp, Warning, TEXT("[故障体] %s 乱拳命中 %s（距离 %.0f ≤ %.0f）造成 %d 点伤害 → %s"),
+					*GetNameSafe(MyPawn), *GetNameSafe(Target), Dist, InstanceData.HitRange, InstanceData.Damage,
+					bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
+			}
 				else
 				{
 					UE_LOG(LogTemp, Display, TEXT("[故障体] %s 乱拳落空（%s 已拉开 %.0f > %.0f）"),

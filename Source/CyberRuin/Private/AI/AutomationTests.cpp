@@ -8,6 +8,7 @@
 
 #include "AI/AttackSlotSubsystem.h"
 #include "AI/CyberEnemyAIController.h"
+#include "AI/CyberEnemySpawner.h"
 #include "AI/PatrolRouteComponent.h"
 #include "Engine/TargetPoint.h"
 #include "Engine/World.h"
@@ -186,6 +187,61 @@ bool FCyberRuinGlitchMutualCombatTest::RunTest(const FString& Parameters)
 
 	// 尸体免疫：死后不再挨打（故障体不会对着尸体永续挥拳的底座保障）
 	TestFalse(TEXT("尸体免疫"), AICB->TryReceiveHit(PawnA, 250.f, 30));
+
+	World->DestroyWorld(false);
+	return true;
+}
+
+// ---- 生成系统：数量逐只生成 + 掠食者单局全局上限（多 Spawner 共享全场活体计数） ----
+// 注入引擎 ACharacter 类当"怪"（不依赖 Content 资产）；间隔 0 = 同步连发，测试环境无需定时器 tick
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCyberRuinSpawnerTest, "CyberRuin.AI.Spawner.SpawnCountAndLimit",
+	EAutomationTestFlags::EngineFilter | EAutomationTestFlags::EditorContext)
+
+bool FCyberRuinSpawnerTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = MakeTestWorld(TEXT("CyberRuinSpawnerTest"));
+	if (!TestNotNull(TEXT("测试世界"), World))
+	{
+		return false;
+	}
+
+	// Spawner A：哨兵型，数量 3，同步连发，无 navmesh 校验（测试环境）
+	ACyberEnemySpawner* SpawnerA = World->SpawnActorDeferred<ACyberEnemySpawner>(
+		ACyberEnemySpawner::StaticClass(), FTransform::Identity);
+	if (!TestNotNull(TEXT("Spawner A"), SpawnerA))
+	{
+		return false;
+	}
+	SpawnerA->bAutoBegin = false;
+	SpawnerA->OverrideEnemyClass = ACharacter::StaticClass();
+	SpawnerA->EnemyType = ECyberSpawnerEnemy::Sentinel;
+	SpawnerA->SpawnCount = 3;
+	SpawnerA->SpawnInterval = 0.f;
+	SpawnerA->bRequireNavigableSpawn = false;
+	SpawnerA->FinishSpawning(FTransform::Identity);
+	SpawnerA->BeginSpawning();
+	TestEqual(TEXT("A 逐只生成 3/3"), SpawnerA->GetSpawnedCount(), 3);
+
+	// Spawner B：掠食者型，数量 5，上限 2——全场已有 3 只活体（A 生成的）→ 全部拦截
+	ACyberEnemySpawner* SpawnerB = World->SpawnActorDeferred<ACyberEnemySpawner>(
+		ACyberEnemySpawner::StaticClass(), FTransform::Identity);
+	if (!TestNotNull(TEXT("Spawner B"), SpawnerB))
+	{
+		return false;
+	}
+	SpawnerB->bAutoBegin = false;
+	SpawnerB->OverrideEnemyClass = ACharacter::StaticClass();
+	SpawnerB->EnemyType = ECyberSpawnerEnemy::Predator;
+	SpawnerB->SpawnCount = 5;
+	SpawnerB->SpawnInterval = 0.f;
+	SpawnerB->bRequireNavigableSpawn = false;
+	SpawnerB->PredatorGlobalLimit = 2;
+	SpawnerB->FinishSpawning(FTransform::Identity);
+	SpawnerB->BeginSpawning();
+	TestEqual(TEXT("B 掠食者上限拦截（0 只）"), SpawnerB->GetSpawnedCount(), 0);
+
+	// 全场活体计数（上限判定的底层通路）：A 生成的 3 只都在
+	TestEqual(TEXT("全场活体计数 3"), ACyberEnemySpawner::CountAliveEnemies(World, ACharacter::StaticClass()), 3);
 
 	World->DestroyWorld(false);
 	return true;

@@ -21,15 +21,16 @@
  */
 /**
  * 单怪灰盒表现包（步态差异化）：跑动混合空间 + 播放速率 + 主行动/受击/死亡动画。
- * LocomotionBlendSpace 为空 = 走 ABP_Unarmed 路线（哨兵），非空 = 怪壳切单节点模式。
+ * LocomotionBlendSpace 为空 = 走 ABP 路线，非空 = 怪壳切单节点模式。
+ * 动画类型放宽为 UAnimationAsset：四怪灰盒是 AnimSequence，审计官 ABP 模式是蒙太奇。
  */
 struct FMonsterVisuals
 {
 	TObjectPtr<class UBlendSpace> LocomotionBlendSpace;
 	float LocomotionPlayRate = 1.f;
-	TObjectPtr<class UAnimSequence> PrimaryActionAnim;
-	TObjectPtr<class UAnimSequence> HitReactAnim;
-	TObjectPtr<class UAnimSequence> DeathAnim;
+	TObjectPtr<class UAnimationAsset> PrimaryActionAnim;
+	TObjectPtr<class UAnimationAsset> HitReactAnim;
+	TObjectPtr<class UAnimationAsset> DeathAnim;
 };
 
 /** 审计官攻击蒙太奇四件套（BuildEnemyAIC 烘焙进 AIC CDO） */
@@ -52,6 +53,10 @@ public:
 	virtual int32 Main(const FString& Params) override;
 
 private:
+	/** 依赖探查（-run=CyberRuinBuildAssets -ProbeDeps）：反射打印 main 侧接口签名/枚举值/基类属性，只读不写 */
+	static int32 ProbeDependencies();
+
+private:
 	/** 建 ST_Sentinel 资产（巡逻/追击/解卡，自包含任务零绑定），返回资产指针 */
 	class UStateTree* BuildSentinelStateTree();
 
@@ -70,8 +75,12 @@ private:
 	/**
 	 * 建审计官攻击蒙太奇：整段动画铺进 DefaultSlot 单节区，在 NotifyTime（攻击生效帧）挂
 	 * UCyberAttackHitAnimNotify（命中结算参数烘焙进通知实例，编辑器可调）。幂等重建。
+	 * Skeleton 缺省 = Manny；审计官正式动画（Hong 骨架）传对应骨架。
 	 */
-	class UAnimMontage* BuildAttackMontage(const FString& AssetName, class UAnimSequence* Anim, float NotifyTime, float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab);
+	class UAnimMontage* BuildAttackMontage(const FString& AssetName, class UAnimSequence* Anim, float NotifyTime, float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab, class USkeleton* Skeleton = nullptr);
+
+	/** 建纯表现蒙太奇（无攻击通知：审计官受击/眩晕/死亡等，ABP 模式下 AnimInstance Montage_Play 播放） */
+	class UAnimMontage* BuildSimpleMontage(const FString& AssetName, class UAnimSequence* Anim, class USkeleton* Skeleton);
 
 	/**
 	 * 建怪物 AIC 蓝图（ACyberEnemyAIController 子类，指定 StateTree 资产 + 战斗底座 + 灰盒表现包）。
@@ -84,17 +93,26 @@ private:
 	class UBlueprint* BuildEnemyAIC(const FString& AssetName, class UStateTree* InStateTree, bool bDebugAutoBreakShield, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals, class UClass* ParentAICClass = nullptr, const FAuditorMontageSet& Montages = FAuditorMontageSet(), bool bTargetOtherEnemies = false);
 
 	/**
-	 * 建怪壳蓝图（BP_BaseEnemy 子类 + AntiStuck 组件 + 可选 PatrolRoute + 指定 AIC + 烘焙 Manny 网格体）。
+	 * 建怪壳蓝图（BP_BaseEnemy 子类 + AntiStuck 组件 + 可选 PatrolRoute + 指定 AIC）。
 	 * MaxWalkSpeed > 0 时覆盖移速（掠食者 420）。
 	 * LocomotionBlendSpace 非空时网格体切单节点模式跑该混合空间（步态差异化），为空保持 ABP_Unarmed。
+	 * Mesh 缺省 = SKM_Manny_Simple（灰盒）；陈昊天正式模型 / 洪韵然审计官传对应 SkeletalMesh。
+	 * AnimClass 非空时网格体挂正式 AnimBP（审计官 ABP_Auditor；此时 LocomotionBlendSpace 应为空走 ABP 模式）。
+	 * MeshTransformSourceBP 非空时从该 BP 读队友调好的 Mesh 相对变换（对齐胶囊体），空则回退模板角色变换。
 	 */
-	class UBlueprint* BuildEnemyPawn(class UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText = FString(), const FColor& LabelColor = FColor::White, float MeshScale = 1.f, class UBlendSpace* LocomotionBlendSpace = nullptr);
+	class UBlueprint* BuildEnemyPawn(class UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText = FString(), const FColor& LabelColor = FColor::White, float MeshScale = 1.f, class UBlendSpace* LocomotionBlendSpace = nullptr, class USkeletalMesh* Mesh = nullptr, class UClass* AnimClass = nullptr, const FString& MeshTransformSourceBP = FString());
 
 	/**
 	 * 程序生成"纯走"1D 混合空间：MF_Unarmed_Walk_Fwd 拉伸铺满 [0, MaxSpeed]（越界速度被钳制），
 	 * 零速回落 MM_Idle。全程不出现跑步——小怪整体步行（方案 §十四）。
 	 */
 	class UBlendSpace1D* BuildWalkOnlyBlendSpace(const FString& AssetName, float MaxSpeed);
+
+	/** 单动画 1D 混合空间（陈昊天骨架：无 idle 动画，零速与全速都铺同一段 walk，静止时原地踏步观感灰盒可接受） */
+	class UBlendSpace1D* BuildSingleAnimBlendSpace(const FString& AssetName, class UAnimSequence* Anim, float MaxSpeed);
+
+	/** 载入动画并校验与指定骨架一致（缺省 Manny；不一致/找不到/叠加动画返回空，AIC 拿到空即不播该动作） */
+	class UAnimSequence* LoadAnimForSkeleton(const FString& AssetPath, class USkeleton* Skeleton = nullptr);
 
 	/** 载入小白人动画并校验与 SKM_Manny_Simple 同骨骼（不匹配/找不到返回空，AIC 拿到空即不播该动作） */
 	class UAnimSequence* LoadMannequinAnim(const FString& AssetPath);

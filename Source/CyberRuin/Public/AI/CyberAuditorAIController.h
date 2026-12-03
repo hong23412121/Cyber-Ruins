@@ -59,6 +59,9 @@ public:
 	/** 攻击生效帧结算：勾取臂命中 → 偷取钩子；其余走基类距离判定 */
 	virtual void HandleAttackHit(float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab) override;
 
+	/** 引擎伤害入口：力场期伤害转击退值（与 TryReceiveHit 同规则）；狂暴期走普通扣血 */
+	virtual void HandlePawnDamaged(AActor* DamagedActor, float Damage, const UDamageType* DamageType, AController* InstigatedBy, AActor* DamageCauser) override;
+
 	/** 240s 力场碎（对局系统就绪后由其调用；灰盒 bAutoPhaseTimer 自动触发） */
 	UFUNCTION(BlueprintCallable, Category = "AI|审计官")
 	void EnterExecutePhase();

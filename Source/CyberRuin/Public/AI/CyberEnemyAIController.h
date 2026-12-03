@@ -112,7 +112,7 @@ public:
 
 	/**
 	 * 攻击生效帧结算（蒙太奇 UCyberAttackHitAnimNotify 回调）：对当前目标按距离判定，
-	 * 命中只打日志（玩家侧接伤害）。派生类可改写：审计官勾取臂命中 → 偷取钩子。
+	 * 命中后调 BPI_Damageable.ApplyDamage 真实扣血（目标未实现接口则保持日志）。派生类可改写：审计官勾取臂命中 → 偷取钩子。
 	 */
 	virtual void HandleAttackHit(float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab);
 
@@ -124,17 +124,17 @@ public:
 	UPROPERTY(EditAnywhere, Category = "表现")
 	float LocomotionPlayRate = 1.f;
 
-	/** 主行动动画（掠食者背刺 / 裁决者开火），由 PlayPrimaryAction 播 */
+	/** 主行动动画（掠食者背刺 / 裁决者开火；审计官 ABP 模式下为蒙太奇），由 PlayPrimaryAction 播 */
 	UPROPERTY(EditAnywhere, Category = "表现")
-	TObjectPtr<UAnimSequence> PrimaryActionAnim;
+	TObjectPtr<UAnimationAsset> PrimaryActionAnim;
 
-	/** 受击动画（破盾等），由 PlayHitReact 播 */
+	/** 受击动画（破盾等；审计官 ABP 模式下为蒙太奇），由 PlayHitReact 播 */
 	UPROPERTY(EditAnywhere, Category = "表现")
-	TObjectPtr<UAnimSequence> HitReactAnim;
+	TObjectPtr<UAnimationAsset> HitReactAnim;
 
-	/** 死亡动画（血量归零时播，非循环播完引擎自动冻末帧；留尸 CorpseLifespanSeconds 秒后销毁） */
+	/** 死亡动画（血量归零时播，非循环播完引擎自动冻末帧；审计官 ABP 模式下为蒙太奇，播完停动画定格） */
 	UPROPERTY(EditAnywhere, Category = "表现")
-	TObjectPtr<UAnimSequence> DeathAnim;
+	TObjectPtr<UAnimationAsset> DeathAnim;
 
 protected:
 	UPROPERTY(VisibleAnywhere, Category = "AI")
@@ -147,6 +147,13 @@ protected:
 	/** 一次性播放动画/蒙太奇（单节点模式）：非循环播完 Tick 自动恢复跑动混合；上一发没播完则跳过（审计官攻击蒙太奇共用此通路） */
 	void PlayOneShot(UAnimationAsset* Anim);
 
+	/**
+	 * 引擎伤害入口（玩家武器走 UGameplayStatics::ApplyDamage → OnTakeAnyDamage）：弹道已判定命中，
+	 * 直接进扣血链路（派生类可改写：审计官力场期伤害转击退）。与 TryReceiveHit 的距离判定通路并存。
+	 */
+	UFUNCTION()
+	virtual void HandlePawnDamaged(AActor* DamagedActor, float Damage, const UDamageType* DamageType, AController* InstigatedBy, AActor* DamageCauser);
+
 private:
 	/** 感知回调：写目标状态 + 向 StateTree 发事件（Seen 带目标载荷，Lost 清状态） */
 	UFUNCTION()
@@ -158,6 +165,9 @@ private:
 
 	/** 一次性动作剩余时长（>0 = 动作播放中，Tick 里倒数归零后恢复跑动混合） */
 	float ActionRemaining = 0.f;
+
+	/** ABP 模式死亡蒙太奇播放中（Tick 归零时停动画定格末帧，防 ABP 回 Idle 状态机"诈尸"） */
+	bool bDeathMontagePlaying = false;
 
 	/** 扣血并处理后果（受击动画 / 死亡），供 TryReceiveHit 与调试通路共用 */
 	void ApplyHit(int32 Damage);

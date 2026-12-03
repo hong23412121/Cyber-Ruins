@@ -18,6 +18,7 @@
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimTypes.h"
 #include "Animation/BlendSpace1D.h"
+#include "Animation/Skeleton.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StateTreeAIComponent.h"
 #include "Components/StateTreeAIComponentSchema.h"
@@ -52,6 +53,22 @@ namespace
 		{
 			Package->FullyLoad();
 		}
+	}
+
+	/** 从队友的视觉壳 BP（Chen 的 BP_Sentry 等）读 Mesh 相对变换——队友已调好的正确对齐值（Z 下沉 + 朝向） */
+	bool GetMeshTransformFromBP(const FString& BlueprintPath, FVector& OutLocation, FRotator& OutRotation)
+	{
+		UBlueprint* SourceBP = LoadObject<UBlueprint>(nullptr, *BlueprintPath);
+		const ACharacter* SourceCDO = SourceBP && SourceBP->GeneratedClass
+			? Cast<ACharacter>(SourceBP->GeneratedClass->GetDefaultObject()) : nullptr;
+		const USkeletalMeshComponent* SourceMesh = SourceCDO ? SourceCDO->GetMesh() : nullptr;
+		if (!SourceMesh)
+		{
+			return false;
+		}
+		OutLocation = SourceMesh->GetRelativeLocation();
+		OutRotation = SourceMesh->GetRelativeRotation();
+		return true;
 	}
 
 	/** 给 BP 烘焙一个头顶彩色名牌（SCS 节点 NameTag，幂等：已存在则只更新模板属性）。
@@ -454,6 +471,12 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildGlitchStateTree()
 
 UAnimSequence* UCyberRuinBuildAssetsCommandlet::LoadMannequinAnim(const FString& AssetPath)
 {
+	USkeletalMesh* MannyMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
+	return LoadAnimForSkeleton(AssetPath, MannyMesh ? MannyMesh->GetSkeleton() : nullptr);
+}
+
+UAnimSequence* UCyberRuinBuildAssetsCommandlet::LoadAnimForSkeleton(const FString& AssetPath, USkeleton* Skeleton)
+{
 	UAnimSequence* Anim = LoadObject<UAnimSequence>(nullptr, *AssetPath);
 	if (!Anim)
 	{
@@ -461,11 +484,10 @@ UAnimSequence* UCyberRuinBuildAssetsCommandlet::LoadMannequinAnim(const FString&
 		return nullptr;
 	}
 
-	// 骨架校验：动画必须与怪壳网格体（SKM_Manny_Simple）同骨架，否则单节点播放会静默失败
-	USkeletalMesh* MannyMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
-	if (MannyMesh && Anim->GetSkeleton() != MannyMesh->GetSkeleton())
+	// 骨架校验：动画必须与怪壳网格体同骨架，否则单节点播放会静默失败
+	if (Skeleton && Anim->GetSkeleton() != Skeleton)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("[CyberRuinBuildAssets] %s 与 SKM_Manny_Simple 骨架不一致，不接入"), *AssetPath);
+		UE_LOG(LogTemp, Warning, TEXT("[CyberRuinBuildAssets] %s 与目标骨架不一致，不接入"), *AssetPath);
 		return nullptr;
 	}
 
@@ -520,7 +542,43 @@ UBlendSpace1D* UCyberRuinBuildAssetsCommandlet::BuildWalkOnlyBlendSpace(const FS
 	return BlendSpace;
 }
 
-UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString& AssetName, UAnimSequence* Anim, float NotifyTime, float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab)
+UBlendSpace1D* UCyberRuinBuildAssetsCommandlet::BuildSingleAnimBlendSpace(const FString& AssetName, UAnimSequence* Anim, float MaxSpeed)
+{
+	// 陈昊天骨架的灰盒步态：模型侧只给了 walk 单动画（无 idle）——零速与全速都铺同一段，
+	// 静止时原地踏步（观感灰盒可接受，正式 idle 由模型侧交付后补样本）
+	if (!Anim || !Anim->GetSkeleton())
+	{
+		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败：动画缺失"), *AssetName);
+		return nullptr;
+	}
+
+	UBlendSpace1D* BlendSpace = GetOrCreateAsset<UBlendSpace1D>(FString::Printf(TEXT("/Game/XuTang/%s"), *AssetName), *AssetName);
+	if (!BlendSpace)
+	{
+		return nullptr;
+	}
+
+	if (BlendSpace->GetSkeleton() != Anim->GetSkeleton())
+	{
+		BlendSpace->SetSkeleton(Anim->GetSkeleton());
+	}
+
+	// 幂等重建：清空旧样本，再按本参数重铺
+	while (BlendSpace->GetNumberOfBlendSamples() > 0)
+	{
+		BlendSpace->DeleteSample(0);
+	}
+	BlendSpace->AddSample(Anim, FVector(0.f));
+	BlendSpace->AddSample(Anim, FVector(MaxSpeed, 0.f, 0.f));
+	BlendSpace->ValidateSampleData();
+	BlendSpace->ResampleData();
+
+	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] %s 建成：单动画铺 0~%.0f（%s）"),
+		*AssetName, MaxSpeed, *Anim->GetName());
+	return BlendSpace;
+}
+
+UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString& AssetName, UAnimSequence* Anim, float NotifyTime, float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab, USkeleton* Skeleton)
 {
 	if (!Anim)
 	{
@@ -528,10 +586,15 @@ UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString&
 		return nullptr;
 	}
 
-	USkeletalMesh* MannyMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
-	if (!MannyMesh || !MannyMesh->GetSkeleton())
+	// 骨架缺省 = Manny（灰盒 Mixamo 蒙太奇）；审计官正式动画传 Hong 骨架
+	if (!Skeleton)
 	{
-		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败：缺 SKM_Manny_Simple 骨架"), *AssetName);
+		USkeletalMesh* MannyMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
+		Skeleton = MannyMesh ? MannyMesh->GetSkeleton() : nullptr;
+	}
+	if (!Skeleton)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败：缺骨架"), *AssetName);
 		return nullptr;
 	}
 
@@ -545,7 +608,7 @@ UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString&
 	Montage->SlotAnimTracks.Empty();
 	Montage->CompositeSections.Empty();
 	Montage->Notifies.Empty();
-	Montage->SetSkeleton(MannyMesh->GetSkeleton());
+	Montage->SetSkeleton(Skeleton);
 
 	// 单槽单段：整段动画铺进 DefaultSlot（单节点实例的蒙太奇分支按首槽名走预览槽）
 	FSlotAnimationTrack& Track = Montage->AddSlot(TEXT("DefaultSlot"));
@@ -562,7 +625,13 @@ UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString&
 	Section.SectionName = TEXT("Default");
 	Section.NextSectionName = NAME_None;
 
-	// 攻击生效帧通知：命中结算参数烘焙进通知实例（每个攻击一份，编辑器里可调）
+	// 长度先落盘（CalculateSequenceLength 只返回计算值不落盘，须 SetCompositeLength 存回，否则 GetPlayLength=0）
+	Montage->SetCompositeLength(Montage->CalculateSequenceLength());
+
+	// 攻击生效帧通知：命中结算参数烘焙进通知实例（每个攻击一份，编辑器里可调）。
+	// 必须在 SetCompositeLength 之后锚定：FAnimNotifyEvent 默认 LinkMethod=Relative，
+	// SetTime(Absolute) 转换会除以当前 CompositeLength——长度还是旧动画的（如 1.2s）时锚定，
+	// 新长度（3.17s）落盘后触发时间会漂到末尾（生效帧=全长，勾取臂实测踩坑）
 	FAnimNotifyEvent& NotifyEvent = Montage->Notifies.AddDefaulted_GetRef();
 	NotifyEvent.NotifyName = TEXT("AttackHit");
 	UCyberAttackHitAnimNotify* HitNotify = NewObject<UCyberAttackHitAnimNotify>(Montage, NAME_None, RF_Transactional);
@@ -576,8 +645,6 @@ UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString&
 	NotifyEvent.SetTime(NotifyTime, EAnimLinkMethod::Absolute);
 
 	Montage->SortNotifies();
-	// CalculateSequenceLength 只返回计算值不落盘，须 SetCompositeLength 存回（引擎 PostLoad 同款流程），否则 GetPlayLength=0
-	Montage->SetCompositeLength(Montage->CalculateSequenceLength());
 	// 单节点切换要脆不要糊：混合入/出归零（默认 0.25s 混入会把开头淡成空姿势）
 	Montage->BlendIn = FAlphaBlend();
 	Montage->BlendOut = FAlphaBlend();
@@ -585,6 +652,58 @@ UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildAttackMontage(const FString&
 	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] %s 建成：全长 %.2fs，生效帧 %.2fs（%s，命中 %.0fcm，伤害 %d）"),
 		*AssetName, Montage->GetPlayLength(), NotifyEvent.GetTriggerTime(),
 		bIsGrab ? TEXT("勾取臂") : (bIsAOE ? TEXT("AOE") : TEXT("近战")), HitRange, Damage);
+	return Montage;
+}
+
+UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildSimpleMontage(const FString& AssetName, UAnimSequence* Anim, USkeleton* Skeleton)
+{
+	if (!Anim)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败：动画缺失"), *AssetName);
+		return nullptr;
+	}
+
+	if (!Skeleton)
+	{
+		Skeleton = Anim->GetSkeleton(); // 纯表现蒙太奇：直接用动画自带骨架
+	}
+	if (!Skeleton)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[CyberRuinBuildAssets] 建 %s 失败：缺骨架"), *AssetName);
+		return nullptr;
+	}
+
+	UAnimMontage* Montage = GetOrCreateAsset<UAnimMontage>(FString::Printf(TEXT("/Game/XuTang/%s"), *AssetName), *AssetName);
+	if (!Montage)
+	{
+		return nullptr;
+	}
+
+	// 幂等重建（与 BuildAttackMontage 同构，但不挂攻击通知——受击/眩晕/死亡纯表现）
+	Montage->SlotAnimTracks.Empty();
+	Montage->CompositeSections.Empty();
+	Montage->Notifies.Empty();
+	Montage->SetSkeleton(Skeleton);
+
+	FSlotAnimationTrack& Track = Montage->AddSlot(TEXT("DefaultSlot"));
+	FAnimSegment& Segment = Track.AnimTrack.AnimSegments.AddDefaulted_GetRef();
+	Segment.SetAnimReference(Anim);
+	Segment.StartPos = 0.f;
+	Segment.AnimStartTime = 0.f;
+	Segment.AnimEndTime = Anim->GetPlayLength();
+	Segment.AnimPlayRate = 1.f;
+	Segment.LoopingCount = 1;
+
+	FCompositeSection& Section = Montage->CompositeSections.AddDefaulted_GetRef();
+	Section.SectionName = TEXT("Default");
+	Section.NextSectionName = NAME_None;
+
+	Montage->SetCompositeLength(Montage->CalculateSequenceLength());
+	Montage->BlendIn = FAlphaBlend();
+	Montage->BlendOut = FAlphaBlend();
+
+	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] %s 建成（纯表现，全长 %.2fs）"),
+		*AssetName, Montage->GetPlayLength());
 	return Montage;
 }
 
@@ -625,7 +744,7 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetN
 	return AICBlueprint;
 }
 
-UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText, const FColor& LabelColor, float MeshScale, UBlendSpace* LocomotionBlendSpace)
+UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText, const FColor& LabelColor, float MeshScale, UBlendSpace* LocomotionBlendSpace, USkeletalMesh* Mesh, UClass* AnimClass, const FString& MeshTransformSourceBP)
 {
 	// 父类 = 洪韵然的 BP_BaseEnemy（Core 框架）
 	UBlueprint* BaseEnemyBP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/Core/BaseClasses/BP_BaseEnemy.BP_BaseEnemy"));
@@ -680,16 +799,22 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 		}
 
 		// 默认值：实体外观（出厂自带骨骼网格体，不再只是碰撞胶囊）
-		// 玩家默认是 SKM_Quinn_Simple，怪用 SKM_Manny_Simple 天然区分敌我
+		// Mesh 缺省 = SKM_Manny_Simple（灰盒）；陈昊天正式模型 / 洪韵然审计官传对应 SkeletalMesh
 		USkeletalMeshComponent* EnemyMesh = EnemyCharCDO->GetMesh();
-		USkeletalMesh* MannyMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
-		if (EnemyMesh && MannyMesh)
+		USkeletalMesh* MeshToBake = Mesh ? Mesh : LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
+		if (EnemyMesh && MeshToBake)
 		{
-			EnemyMesh->SetSkeletalMesh(MannyMesh, false);
+			EnemyMesh->SetSkeletalMesh(MeshToBake, false);
 
-			// 步态分支（方案 §十四）：传了专属混合空间 = 单节点模式（AIC Tick 按速度驱动），否则走项目 ABP_Unarmed（哨兵）
-			if (LocomotionBlendSpace)
+			// 步态分支：正式 AnimBP 优先（审计官 ABP_Auditor）→ 单节点模式（专属混合空间）→ 项目 ABP_Unarmed
+			if (AnimClass)
 			{
+				EnemyMesh->SetAnimInstanceClass(AnimClass);
+				EnemyMesh->SetAnimationMode(EAnimationMode::AnimationBlueprint);
+			}
+			else if (LocomotionBlendSpace)
+			{
+				// 传了专属混合空间 = 单节点模式（AIC Tick 按速度驱动）
 				EnemyMesh->SetAnimInstanceClass(nullptr);
 				EnemyMesh->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 				EnemyMesh->AnimationData.AnimToPlay = LocomotionBlendSpace;
@@ -707,18 +832,29 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 				}
 			}
 
-			// 对齐胶囊体：复制模板角色 BP_ThirdPersonCharacter 的 Mesh 相对变换（Z 下移 + 朝向偏转），避免半截埋地/悬浮
-			if (UBlueprint* TemplateCharBP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/ThirdPerson/Blueprints/BP_ThirdPersonCharacter.BP_ThirdPersonCharacter")))
+			// 对齐胶囊体：优先读队友视觉壳 BP 里调好的 Mesh 相对变换（Chen 模型的正确 Z 下沉 + 朝向），
+			// 没给来源 BP 则回退模板角色 BP_ThirdPersonCharacter 的变换（Manny 基线）
+			FVector MeshRelativeLocation = FVector::ZeroVector;
+			FRotator MeshRelativeRotation = FRotator::ZeroRotator;
+			const bool bHasTransform = !MeshTransformSourceBP.IsEmpty()
+				? GetMeshTransformFromBP(MeshTransformSourceBP, MeshRelativeLocation, MeshRelativeRotation)
+				: false;
+			if (!bHasTransform)
 			{
-				if (const ACharacter* TemplateCDO = Cast<ACharacter>(TemplateCharBP->GeneratedClass->GetDefaultObject()))
+				if (UBlueprint* TemplateCharBP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/ThirdPerson/Blueprints/BP_ThirdPersonCharacter.BP_ThirdPersonCharacter")))
 				{
-					if (const USkeletalMeshComponent* TemplateMesh = TemplateCDO->GetMesh())
+					if (const ACharacter* TemplateCDO = Cast<ACharacter>(TemplateCharBP->GeneratedClass->GetDefaultObject()))
 					{
-						EnemyMesh->SetRelativeLocation(TemplateMesh->GetRelativeLocation(), false);
-						EnemyMesh->SetRelativeRotation(TemplateMesh->GetRelativeRotation(), false);
+						if (const USkeletalMeshComponent* TemplateMesh = TemplateCDO->GetMesh())
+						{
+							MeshRelativeLocation = TemplateMesh->GetRelativeLocation();
+							MeshRelativeRotation = TemplateMesh->GetRelativeRotation();
+						}
 					}
 				}
 			}
+			EnemyMesh->SetRelativeLocation(MeshRelativeLocation, false);
+			EnemyMesh->SetRelativeRotation(MeshRelativeRotation, false);
 
 			// 体型区分（只缩 Mesh 不缩胶囊，寻路/碰撞与已验证基线完全一致）：掠食者矮壮、裁决者魁梧、审计官高大
 			EnemyMesh->SetRelativeScale3D(FVector(FMath::Max(MeshScale, 0.1f)));
@@ -746,22 +882,24 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildSwarmDroneBlueprint()
 		return nullptr;
 	}
 
-	// CDO 烘焙可见网格体：引擎基础形状立方体缩到 50cm（原生 Mesh 组件缺省无网格，不可见没法测）
+	// CDO 烘焙正式外观：陈昊天 swarm 模型 + ABP_Swarm（找不到回退引擎立方体保可见性）
 	if (ASwarmDrone* DroneCDO = Cast<ASwarmDrone>(DroneBP->GeneratedClass->GetDefaultObject()))
 	{
-		UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/SM_Cube.SM_Cube"));
-		if (!CubeMesh)
+		USkeletalMesh* SwarmMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/swarm/swarm_move"));
+		UBlueprint* SwarmABP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/Chen/Monsters/swarm/ABP_Swarm.ABP_Swarm"));
+		if (SwarmMesh && DroneCDO->Mesh)
 		{
-			CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
-		}
-		if (CubeMesh && DroneCDO->Mesh)
-		{
-			DroneCDO->Mesh->SetStaticMesh(CubeMesh);
-			DroneCDO->Mesh->SetRelativeScale3D(FVector(0.5f));
+			DroneCDO->Mesh->SetSkeletalMesh(SwarmMesh, false);
+			if (SwarmABP && SwarmABP->GeneratedClass)
+			{
+				DroneCDO->Mesh->SetAnimInstanceClass(Cast<UClass>(SwarmABP->GeneratedClass));
+			}
+			UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] BP_Drone 换装陈昊天 swarm 模型%s"),
+				SwarmABP ? TEXT(" + ABP_Swarm") : TEXT("（ABP_Swarm 缺失，无动画）"));
 		}
 		else
 		{
-			UE_LOG(LogTemp, Warning, TEXT("[CyberRuinBuildAssets] 找不到引擎立方体网格，无人机将不可见"));
+			UE_LOG(LogTemp, Warning, TEXT("[CyberRuinBuildAssets] 找不到陈昊天 swarm 模型，无人机无外观（骨骼组件挂不了静态立方体）"));
 		}
 	}
 	FKismetEditorUtilities::CompileBlueprint(DroneBP);
@@ -789,8 +927,104 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildSwarmHiveBlueprint(UBlueprint*
 	return HiveBP;
 }
 
+namespace
+{
+	/** 探查辅助：反射打印一个 BP 类的父类/接口/属性/函数签名（含参数与返回值类型） */
+	void DumpClassDeps(const FString& ClassPath)
+	{
+		UClass* Cls = LoadObject<UClass>(nullptr, *ClassPath);
+		if (!Cls)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Probe] 加载失败: %s"), *ClassPath);
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Probe] ===== %s ===== 父类=%s"), *Cls->GetName(), *Cls->GetSuperClass()->GetName());
+		for (const FImplementedInterface& II : Cls->Interfaces)
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   实现接口: %s"), *II.Class->GetName());
+		}
+		for (TFieldIterator<FProperty> It(Cls, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   属性: %s %s"), *It->GetClass()->GetName(), *It->GetName());
+		}
+		for (TFieldIterator<UFunction> It(Cls, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+		{
+			UFunction* Fn = *It;
+			FString Params;
+			for (TFieldIterator<FProperty> PIt(Fn, EFieldIteratorFlags::ExcludeSuper); PIt; ++PIt)
+			{
+				const TCHAR* Sep = Params.IsEmpty() ? TEXT("") : TEXT(", ");
+				if (PIt->HasAnyPropertyFlags(CPF_ReturnParm))
+				{
+					Params += FString::Printf(TEXT("%s-> %s %s"), Sep, *PIt->GetClass()->GetName(), *PIt->GetName());
+				}
+				else
+				{
+					Params += FString::Printf(TEXT("%s%s %s"), Sep, *PIt->GetClass()->GetName(), *PIt->GetName());
+				}
+			}
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   函数: %s(%s)"), *Fn->GetName(), *Params);
+		}
+	}
+
+	/** 探查辅助：打印 UserDefinedEnum 全部值名 */
+	void DumpEnumDeps(const FString& EnumPath)
+	{
+		UEnum* Enum = LoadObject<UEnum>(nullptr, *EnumPath);
+		if (!Enum)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Probe] 枚举加载失败: %s"), *EnumPath);
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Probe] ===== %s ====="), *Enum->GetName());
+		for (int32 i = 0; i < Enum->NumEnums(); ++i)
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   [%d] %s"), i, *Enum->GetNameStringByIndex(i));
+		}
+	}
+}
+
+int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
+{
+	UE_LOG(LogTemp, Display, TEXT("[Probe] ===== 依赖探查开始 ====="));
+
+	// 接口签名（怪→玩家伤害 / 物资 / 交互）
+	DumpClassDeps(TEXT("/Game/Core/Interfaces/BPI_Damageable.BPI_Damageable_C"));
+	DumpClassDeps(TEXT("/Game/Core/Interfaces/BPI_InventoryHolder.BPI_InventoryHolder_C"));
+	DumpClassDeps(TEXT("/Game/Core/Interfaces/BPI_Interactable.BPI_Interactable_C"));
+
+	// 枚举值（对局流程 / 审计官阶段 / 敌人类型 / 撤离结果）
+	DumpEnumDeps(TEXT("/Game/Core/Types/E_GameFlowState.E_GameFlowState"));
+	DumpEnumDeps(TEXT("/Game/Core/Types/E_AuditorPhase.E_AuditorPhase"));
+	DumpEnumDeps(TEXT("/Game/Core/Types/E_EnemyType.E_EnemyType"));
+	DumpEnumDeps(TEXT("/Game/Core/Types/E_ExtractionResult.E_ExtractionResult"));
+
+	// 基类与管理者（撤离点 / 玩家基类 / 敌人基类 / GameState / GameMode）
+	DumpClassDeps(TEXT("/Game/Core/BaseClasses/BP_BaseExtractionPoint.BP_BaseExtractionPoint_C"));
+	DumpClassDeps(TEXT("/Game/Core/BaseClasses/BP_BaseCharacter.BP_BaseCharacter_C"));
+	DumpClassDeps(TEXT("/Game/Core/BaseClasses/BP_BaseEnemy.BP_BaseEnemy_C"));
+	DumpClassDeps(TEXT("/Game/Core/Managers/BP_CyberRelicGameState.BP_CyberRelicGameState_C"));
+	DumpClassDeps(TEXT("/Game/Core/Managers/BP_CyberRelicGameMode.BP_CyberRelicGameMode_C"));
+
+	// 玩家 Pawn 候选（确认谁实现了 BPI_Damageable，怪打谁）
+	DumpClassDeps(TEXT("/Game/XuTang/Characters/BP_Player.BP_Player_C"));
+	DumpClassDeps(TEXT("/Game/ThirdPerson/Blueprints/BP_ThirdPersonCharacter.BP_ThirdPersonCharacter_C"));
+
+	// 物资系统（审计官偷遗物钩子的目标侧）
+	DumpClassDeps(TEXT("/Game/XuTang/Items/BP_InventoryComponent.BP_InventoryComponent_C"));
+	DumpClassDeps(TEXT("/Game/XuTang/Items/BPI_LootInteractable.BPI_LootInteractable_C"));
+
+	UE_LOG(LogTemp, Display, TEXT("[Probe] ===== 依赖探查完成 ====="));
+	return 0;
+}
+
 int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 {
+	if (Params.Contains(TEXT("ProbeDeps")))
+	{
+		return ProbeDependencies();
+	}
+
 	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] 开始构建怪物 AI 资产……"));
 
 	// ---------- 哨兵 ----------
@@ -799,26 +1033,25 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	// 灰盒表现：常规巡逻步。原方案哨兵保持 ABP_Unarmed，但实机发现该 ABP 对 AI Pawn 不产步行姿态（整场平移，
-	// 疑似依赖玩家侧状态；nullrhi 阶段看不见画面所以此前未暴露）——灰盒期四怪统一单节点机制，正式 AnimBP 由模型侧交付时接管
-	UBlendSpace1D* PatrolBS = BuildWalkOnlyBlendSpace(TEXT("BS_Sentinel_Patrol"), 500.f);
+	// 正式表现（陈昊天资产接线）：sentry_body 模型 + Move 步态 + Ram 挥击；Chen 未提供受击/死亡动画（留空不播）
+	USkeletalMesh* SentryMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/sentry/sentry_body"));
+	UAnimSequence* SentryWalk = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/sentry/Move"), SentryMesh ? SentryMesh->GetSkeleton() : nullptr);
+	UAnimSequence* SentryStrike = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/sentry/Ram"), SentryMesh ? SentryMesh->GetSkeleton() : nullptr);
+	UBlendSpace1D* PatrolBS = BuildSingleAnimBlendSpace(TEXT("BS_Sentinel_Patrol"), SentryWalk, 500.f);
 	if (!PatrolBS || !SaveAsset(PatrolBS))
 	{
 		return 1;
 	}
 	FMonsterVisuals SentinelVisuals;
 	SentinelVisuals.LocomotionBlendSpace = PatrolBS;
-	// 哨兵近战挥击用重击观感的 MM_ChargedAttack；受击替身沿用 MM_Attack_03（HitReact 全家是叠加动画，单节点模式下不可用）
-	SentinelVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_ChargedAttack"));
-	SentinelVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
-	SentinelVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
+	SentinelVisuals.PrimaryActionAnim = SentryStrike;
 	// 哨兵默认开受击测试旗：PIE 走近它 250cm 即自动挨刀，无玩家侧攻击代码也能验收 受击→死亡→留尸→销毁 全链路（玩家侧就绪后关）
 	UBlueprint* SentinelAIC = BuildEnemyAIC(TEXT("BP_AIC_Sentinel"), SentinelTree, false, 80.f, true, SentinelVisuals);
 	if (!SentinelAIC || !SaveAsset(SentinelAIC))
 	{
 		return 1;
 	}
-	UBlueprint* SentinelPawn = BuildEnemyPawn(SentinelAIC, TEXT("BP_Enemy_Sentinel"), 0.f, true, TEXT("Sentinel"), FColor(200, 200, 255), 1.0f, PatrolBS);
+	UBlueprint* SentinelPawn = BuildEnemyPawn(SentinelAIC, TEXT("BP_Enemy_Sentinel"), 0.f, true, TEXT("Sentinel"), FColor(200, 200, 255), 1.0f, PatrolBS, SentryMesh, nullptr, TEXT("/Game/Chen/Monsters/sentry/BP_Sentry"));
 	if (!SentinelPawn || !SaveAsset(SentinelPawn))
 	{
 		return 1;
@@ -830,8 +1063,11 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	// 灰盒表现：潜行步态（纯走拉伸到 500，播放 0.9 提速显鬼祟）+ MM_Attack_01 当背刺击动作
-	UBlendSpace1D* ProwlBS = BuildWalkOnlyBlendSpace(TEXT("BS_Predator_Prowl"), 500.f);
+	// 正式表现：predator_walk 模型 + 步态 + swipe_l 背刺击；播放 0.9 提速显鬼祟
+	USkeletalMesh* PredatorMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/predator/predator_walk"));
+	UAnimSequence* PredatorWalk = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/predator/predator_walk_Anim"), PredatorMesh ? PredatorMesh->GetSkeleton() : nullptr);
+	UAnimSequence* PredatorSwipe = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/predator/predator_swipe_l"), PredatorMesh ? PredatorMesh->GetSkeleton() : nullptr);
+	UBlendSpace1D* ProwlBS = BuildSingleAnimBlendSpace(TEXT("BS_Predator_Prowl"), PredatorWalk, 500.f);
 	if (!ProwlBS || !SaveAsset(ProwlBS))
 	{
 		return 1;
@@ -839,15 +1075,13 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	FMonsterVisuals PredatorVisuals;
 	PredatorVisuals.LocomotionBlendSpace = ProwlBS;
 	PredatorVisuals.LocomotionPlayRate = 0.9f;
-	PredatorVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01"));
-	PredatorVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
-	PredatorVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
+	PredatorVisuals.PrimaryActionAnim = PredatorSwipe;
 	UBlueprint* PredatorAIC = BuildEnemyAIC(TEXT("BP_AIC_Predator"), PredatorTree, false, 50.f, false, PredatorVisuals);
 	if (!PredatorAIC || !SaveAsset(PredatorAIC))
 	{
 		return 1;
 	}
-	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 420.f, false, TEXT("Predator"), FColor(255, 70, 0), 0.85f, ProwlBS);
+	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 420.f, false, TEXT("Predator"), FColor(255, 70, 0), 0.85f, ProwlBS, PredatorMesh, nullptr, TEXT("/Game/Chen/Monsters/predator/BP_Predator"));
 	if (!PredatorPawn || !SaveAsset(PredatorPawn))
 	{
 		return 1;
@@ -859,9 +1093,12 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	// 灰盒表现：重装步态（纯走拉伸到 500，播放 0.8 减速显沉重）+ MM_Attack_02 当开火。
-	// 破盾受击用 MM_Attack_03 替身：项目 HitReact 全家是叠加动画，单节点模式没有基姿态可叠会姿势错乱（详见 LoadMannequinAnim 防线）
-	UBlendSpace1D* PlodBS = BuildWalkOnlyBlendSpace(TEXT("BS_Arbiter_Plod"), 500.f);
+	// 正式表现：arbiter_move 模型 + 步态（播放 0.8 沉重）+ attack_ranged 开火 + arbiter_death 死亡
+	USkeletalMesh* ArbiterMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/arbiter/arbiter_move"));
+	UAnimSequence* ArbiterWalk = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/arbiter/arbiter_move_Anim"), ArbiterMesh ? ArbiterMesh->GetSkeleton() : nullptr);
+	UAnimSequence* ArbiterFire = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/arbiter/arbiter_attack_ranged"), ArbiterMesh ? ArbiterMesh->GetSkeleton() : nullptr);
+	UAnimSequence* ArbiterDeath = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/arbiter/arbiter_death"), ArbiterMesh ? ArbiterMesh->GetSkeleton() : nullptr);
+	UBlendSpace1D* PlodBS = BuildSingleAnimBlendSpace(TEXT("BS_Arbiter_Plod"), ArbiterWalk, 500.f);
 	if (!PlodBS || !SaveAsset(PlodBS))
 	{
 		return 1;
@@ -869,15 +1106,14 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	FMonsterVisuals ArbiterVisuals;
 	ArbiterVisuals.LocomotionBlendSpace = PlodBS;
 	ArbiterVisuals.LocomotionPlayRate = 0.8f;
-	ArbiterVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_02"));
-	ArbiterVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
-	ArbiterVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
+	ArbiterVisuals.PrimaryActionAnim = ArbiterFire;
+	ArbiterVisuals.DeathAnim = ArbiterDeath;
 	UBlueprint* ArbiterAIC = BuildEnemyAIC(TEXT("BP_AIC_Arbiter"), ArbiterTree, true, 150.f, false, ArbiterVisuals);
 	if (!ArbiterAIC || !SaveAsset(ArbiterAIC))
 	{
 		return 1;
 	}
-	UBlueprint* ArbiterPawn = BuildEnemyPawn(ArbiterAIC, TEXT("BP_Enemy_Arbiter"), 0.f, false, TEXT("Arbiter"), FColor(0, 150, 255), 1.3f, PlodBS);
+	UBlueprint* ArbiterPawn = BuildEnemyPawn(ArbiterAIC, TEXT("BP_Enemy_Arbiter"), 0.f, false, TEXT("Arbiter"), FColor(0, 150, 255), 1.3f, PlodBS, ArbiterMesh, nullptr, TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter"));
 	if (!ArbiterPawn || !SaveAsset(ArbiterPawn))
 	{
 		return 1;
@@ -889,35 +1125,49 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	// 灰盒表现：大步流走（纯走 500，播放 0.95）
-	UBlendSpace1D* StrideBS = BuildWalkOnlyBlendSpace(TEXT("BS_Auditor_Stride"), 500.f);
-	if (!StrideBS || !SaveAsset(StrideBS))
-	{
-		return 1;
-	}
-	FMonsterVisuals AuditorVisuals;
-	AuditorVisuals.LocomotionBlendSpace = StrideBS;
-	AuditorVisuals.LocomotionPlayRate = 0.95f;
-	// 力场碎表现用受击替身（HitReact 全家是叠加动画，单节点模式不可用，MM_Attack_03 替身沿用）
-	AuditorVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
-	AuditorVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
+	// 正式表现（洪韵然资产接线）：Catwalk_Idle_02 模型 + ABP_Auditor（正式 AnimBP 接管步态，ABP 模式）；
+	// 攻击/受击/死亡全走蒙太奇（ABP 模式 AnimInstance Montage_Play 通路）
+	USkeletalMesh* AuditorMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Hong/Auditor/Catwalk_Idle_02"));
+	UBlueprint* AuditorABP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/Hong/Auditor/ABP_Auditor"));
+	UClass* AuditorAnimClass = AuditorABP && AuditorABP->GeneratedClass ? Cast<UClass>(AuditorABP->GeneratedClass) : nullptr;
+	USkeleton* AuditorSkeleton = AuditorMesh ? AuditorMesh->GetSkeleton() : nullptr;
 
 	// 攻击蒙太奇 ×4（§九：拳击/反手=普通近战 20/刀，范围攻击=AOE，勾取臂=偷最贵遗物）：
-	// 灰盒映射现有小白人动画（正式动画到位后换蒙太奇内容即可，通知参数编辑器里可调）；
-	// 生效帧取动画打击点的近似比例（MM_Attack_01 的 0.35s 与哨兵 StrikeDelay 同源校准过）
-	UAnimSequence* PunchAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01"));
-	UAnimSequence* BackhandAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
-	UAnimSequence* AoeAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_ChargedAttack"));
-	UAnimSequence* GrabAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_02"));
-	UAnimMontage* PunchMontage = BuildAttackMontage(TEXT("AM_Auditor_Punch"), PunchAnim, 0.35f, 220.f, 20, false, 0.f, false);
-	UAnimMontage* BackhandMontage = BuildAttackMontage(TEXT("AM_Auditor_Backhand"), BackhandAnim, 0.4f * (BackhandAnim ? BackhandAnim->GetPlayLength() : 1.f), 240.f, 20, false, 0.f, false);
-	UAnimMontage* AoeMontage = BuildAttackMontage(TEXT("AM_Auditor_AOE"), AoeAnim, 0.55f * (AoeAnim ? AoeAnim->GetPlayLength() : 1.f), 0.f, 25, true, 320.f, false);
-	UAnimMontage* GrabMontage = BuildAttackMontage(TEXT("AM_Auditor_Grab"), GrabAnim, 0.45f * (GrabAnim ? GrabAnim->GetPlayLength() : 1.f), 260.f, 10, false, 0.f, true);
+	// 洪韵然正式动画（AM_Auditor_* 是 AnimSequence，铺进程序蒙太奇）；Hong 未提供 Grab 动画——用 Backhand 顶（挥臂观感接近）
+	// 生效帧按动画长度比例近似（拳到最远点约 40%），上限 1.2s 防长动画生效过晚；通知参数编辑器里可调
+	UAnimSequence* PunchAnim = LoadAnimForSkeleton(TEXT("/Game/Hong/Auditor/AM_Auditor_Attack_Punch"), AuditorSkeleton);
+	UAnimSequence* BackhandAnim = LoadAnimForSkeleton(TEXT("/Game/Hong/Auditor/AM_Auditor_Attack_Backhand"), AuditorSkeleton);
+	UAnimSequence* AoeAnim = LoadAnimForSkeleton(TEXT("/Game/Hong/Auditor/AM_Auditor_Cast_AOE"), AuditorSkeleton);
+	const auto NotifyAt = [](UAnimSequence* Anim, float Ratio) -> float
+	{
+		return Anim ? FMath::Min(Anim->GetPlayLength() * Ratio, 1.2f) : 0.5f;
+	};
+	UAnimMontage* PunchMontage = BuildAttackMontage(TEXT("AM_Auditor_Punch"), PunchAnim, NotifyAt(PunchAnim, 0.4f), 220.f, 20, false, 0.f, false, AuditorSkeleton);
+	UAnimMontage* BackhandMontage = BuildAttackMontage(TEXT("AM_Auditor_Backhand"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 240.f, 20, false, 0.f, false, AuditorSkeleton);
+	UAnimMontage* AoeMontage = BuildAttackMontage(TEXT("AM_Auditor_AOE"), AoeAnim, NotifyAt(AoeAnim, 0.55f), 0.f, 25, true, 320.f, false, AuditorSkeleton);
+	UAnimMontage* GrabMontage = BuildAttackMontage(TEXT("AM_Auditor_Grab"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 260.f, 10, false, 0.f, true, AuditorSkeleton);
 	if (!PunchMontage || !BackhandMontage || !AoeMontage || !GrabMontage
 		|| !SaveAsset(PunchMontage) || !SaveAsset(BackhandMontage) || !SaveAsset(AoeMontage) || !SaveAsset(GrabMontage))
 	{
 		return 1;
 	}
+
+	// 受击/死亡纯表现蒙太奇（Hong 的 HitReact/Death 是 AnimSequence，ABP 模式下铺蒙太奇播）
+	UAnimSequence* HitReactAnim = LoadAnimForSkeleton(TEXT("/Game/Hong/Auditor/AM_Auditor_HitReact"), AuditorSkeleton);
+	UAnimSequence* DeathAnimSeq = LoadAnimForSkeleton(TEXT("/Game/Hong/Auditor/AM_Auditor_Death"), AuditorSkeleton);
+	UAnimMontage* HitReactMontage = BuildSimpleMontage(TEXT("AM_Auditor_HitReact_Montage"), HitReactAnim, AuditorSkeleton);
+	UAnimMontage* DeathMontage = BuildSimpleMontage(TEXT("AM_Auditor_Death_Montage"), DeathAnimSeq, AuditorSkeleton);
+	if ((!HitReactAnim || !HitReactMontage || !SaveAsset(HitReactMontage))
+		|| (!DeathAnimSeq || !DeathMontage || !SaveAsset(DeathMontage)))
+	{
+		return 1;
+	}
+
+	FMonsterVisuals AuditorVisuals;
+	// ABP 模式：不驱动单节点（LocomotionBlendSpace 留空，步态由 ABP_Auditor 状态机接管）
+	AuditorVisuals.HitReactAnim = HitReactMontage;
+	AuditorVisuals.DeathAnim = DeathMontage;
+
 	FAuditorMontageSet AuditorMontages;
 	AuditorMontages.Punch = PunchMontage;
 	AuditorMontages.Backhand = BackhandMontage;
@@ -930,7 +1180,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 0.f, false, TEXT("Auditor"), FColor(220, 0, 255), 1.55f, StrideBS);
+	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 0.f, false, TEXT("Auditor"), FColor(220, 0, 255), 1.55f, nullptr, AuditorMesh, AuditorAnimClass);
 	if (!AuditorPawn || !SaveAsset(AuditorPawn))
 	{
 		return 1;
@@ -942,8 +1192,12 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	// 灰盒表现：故障步态（纯走拉伸到 500，播放 0.75 减速显抽搐感）+ MM_Attack_01 当乱拳动作
-	UBlendSpace1D* StaggerBS = BuildWalkOnlyBlendSpace(TEXT("BS_Glitch_Stagger"), 500.f);
+	// 正式表现：glitch_walk 模型 + 步态（播放 0.75 减速显抽搐感）+ glitch_attack 乱拳 + glitch_death 死亡
+	USkeletalMesh* GlitchMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/glitch/glitch_walk"));
+	UAnimSequence* GlitchWalk = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch/glitch_walk_Anim"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	UAnimSequence* GlitchAttack = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch/glitch_attack"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	UAnimSequence* GlitchDeath = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch/glitch_death"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	UBlendSpace1D* StaggerBS = BuildSingleAnimBlendSpace(TEXT("BS_Glitch_Stagger"), GlitchWalk, 500.f);
 	if (!StaggerBS || !SaveAsset(StaggerBS))
 	{
 		return 1;
@@ -951,16 +1205,15 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	FMonsterVisuals GlitchVisuals;
 	GlitchVisuals.LocomotionBlendSpace = StaggerBS;
 	GlitchVisuals.LocomotionPlayRate = 0.75f;
-	GlitchVisuals.PrimaryActionAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01"));
-	GlitchVisuals.HitReactAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_03"));
-	GlitchVisuals.DeathAnim = LoadMannequinAnim(TEXT("/Game/Characters/Mannequins/Anims/Death/MM_Death_Front_01"));
-	// 血量 60（玩家单发 20 = 3 发）为占位值，故障体不在 v2.4 定稿表内——待数值定稿后确认
+	GlitchVisuals.PrimaryActionAnim = GlitchAttack;
+	GlitchVisuals.DeathAnim = GlitchDeath;
+	// 血量 60 / 乱拳 15（2026-12-02 用户确认定稿，v2.4 表）
 	UBlueprint* GlitchAIC = BuildEnemyAIC(TEXT("BP_AIC_Glitch"), GlitchTree, false, 60.f, false, GlitchVisuals, nullptr, FAuditorMontageSet(), true);
 	if (!GlitchAIC || !SaveAsset(GlitchAIC))
 	{
 		return 1;
 	}
-	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 0.f, false, TEXT("Glitch"), FColor(0, 255, 255), 0.9f, StaggerBS);
+	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 0.f, false, TEXT("Glitch"), FColor(0, 255, 255), 0.9f, StaggerBS, GlitchMesh, nullptr, TEXT("/Game/Chen/Monsters/glitch/BP_Glitch"));
 	if (!GlitchPawn || !SaveAsset(GlitchPawn))
 	{
 		return 1;

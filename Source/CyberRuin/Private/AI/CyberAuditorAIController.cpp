@@ -1,5 +1,6 @@
 #include "AI/CyberAuditorAIController.h"
 
+#include "AI/CyberAIFunctionLibrary.h"
 #include "AIController.h"
 #include "Animation/AnimMontage.h"
 #include "Engine/EngineTypes.h"
@@ -59,7 +60,7 @@ void ACyberAuditorAIController::HandleAttackHit(float HitRange, int32 Damage, bo
 {
 	if (bIsGrab)
 	{
-		// 勾取臂：命中即触发偷取钩子（BP 侧接背包接口移除最贵遗物 → StoreStolenRelic 回填暂存）
+		// 勾取臂：命中即偷最贵遗物（C++ 反射直连 BP_InventoryComponent.RemoveItem，物资侧就绪前不依赖 BP 手工绑定）
 		AActor* Target = CurrentTarget.Get();
 		if (!Target || !GetPawn())
 		{
@@ -70,8 +71,14 @@ void ACyberAuditorAIController::HandleAttackHit(float HitRange, int32 Damage, bo
 		const float Dist = FVector::Dist2D(GetPawn()->GetActorLocation(), Target->GetActorLocation());
 		if (Dist <= HitRange)
 		{
-			UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 勾取臂命中 %s（距离 %.0f ≤ %.0f）→ 触发偷取最贵遗物"),
+			UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 勾取臂命中 %s（距离 %.0f ≤ %.0f）→ 偷取最贵遗物"),
 				*GetNameSafe(GetPawn()), *GetNameSafe(Target), Dist, HitRange);
+			const FName StolenRelic = UCyberAIFunctionLibrary::StealMostValuableItem(Cast<APawn>(Target));
+			if (!StolenRelic.IsNone())
+			{
+				StoreStolenRelic(StolenRelic);
+			}
+			// BP 侧扩展钩子保留：物资系统就绪后可在此事件里做 UI 提示等表现
 			OnGrabSteal(Cast<APawn>(Target));
 		}
 		else
@@ -83,6 +90,31 @@ void ACyberAuditorAIController::HandleAttackHit(float HitRange, int32 Damage, bo
 	}
 
 	Super::HandleAttackHit(HitRange, Damage, bIsAOE, AoeRadius, bIsGrab);
+}
+
+void ACyberAuditorAIController::HandlePawnDamaged(AActor* DamagedActor, float Damage, const UDamageType* DamageType, AController* InstigatedBy, AActor* DamageCauser)
+{
+	// 力场期（设定：琥珀力场护体打不死）：引擎伤害同样转累计击退值，满值回舱——与 TryReceiveHit 同规则
+	if (bForceFieldActive && !bDead)
+	{
+		if (Damage <= 0.f)
+		{
+			return;
+		}
+
+		KnockbackAccum += Damage;
+		UE_LOG(LogTemp, Warning, TEXT("[审计官] %s 力场吸收 %s 的攻击：伤害 %.0f 转击退值，累计 %.0f / %.0f"),
+			*GetNameSafe(GetPawn()), *GetNameSafe(DamageCauser), Damage, KnockbackAccum, KnockbackThreshold);
+
+		if (KnockbackAccum >= KnockbackThreshold)
+		{
+			EnterPodReturn(false);
+		}
+		return;
+	}
+
+	// 狂暴期：走普通扣血（Health 资产烘焙 350 = 玩家 18 发）
+	Super::HandlePawnDamaged(DamagedActor, Damage, DamageType, InstigatedBy, DamageCauser);
 }
 
 void ACyberAuditorAIController::EnterExecutePhase()

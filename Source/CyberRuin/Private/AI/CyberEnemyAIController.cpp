@@ -1,5 +1,9 @@
 #include "AI/CyberEnemyAIController.h"
 
+#include "AI/CyberAIFunctionLibrary.h"
+
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Animation/AnimSingleNodeInstance.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimationAsset.h"
@@ -82,8 +86,27 @@ void ACyberEnemyAIController::OnPossess(APawn* InPawn)
 	HomeLocation = InPawn ? InPawn->GetActorLocation() : FVector::ZeroVector;
 	// 获取实物此刻的身体坐标，防御性写法
 
+	// 玩家打怪闭环：玩家武器（RifleHitscan/KnifeHitCheck）走引擎 ApplyDamage → OnTakeAnyDamage，
+	// 这里转发进扣血链路（弹道已判定命中，无需再做距离判定）
+	if (InPawn)
+	{
+		InPawn->OnTakeAnyDamage.AddDynamic(this, &ACyberEnemyAIController::HandlePawnDamaged);
+	}
+
 	Super::OnPossess(InPawn);
 	// 把标记好的身体给父类，让他完成剩下的登记流程。结束后大脑就可以接管怪物的身体了
+}
+
+void ACyberEnemyAIController::HandlePawnDamaged(AActor* DamagedActor, float Damage, const UDamageType* DamageType, AController* InstigatedBy, AActor* DamageCauser)
+{
+	if (bDead || Damage <= 0.f)
+	{
+		return;
+	}
+
+	UE_LOG(LogTemp, Warning, TEXT("[Hurt] %s 被 %s 的攻击命中（引擎伤害 %.0f）"),
+		*GetNameSafe(GetPawn()), *GetNameSafe(DamageCauser), Damage);
+	ApplyHit(FMath::Max(FMath::RoundToInt(Damage), 1));
 }
 
 void ACyberEnemyAIController::HandleTargetPerceptionUpdated(AActor* Actor, FAIStimulus Stimulus)
@@ -169,6 +192,15 @@ void ACyberEnemyAIController::Tick(float DeltaSeconds)
 			if (ActionRemaining <= 0.f)
 			{
 				ActionRemaining = 0.f;
+				// ABP 模式死亡蒙太奇播完：停动画定格末帧（ABP 会自动回 Idle 状态机，尸体"诈尸"不行）
+				if (bDeathMontagePlaying)
+				{
+					bDeathMontagePlaying = false;
+					if (USkeletalMeshComponent* EnemyMesh = GetEnemyMesh())
+					{
+						EnemyMesh->Stop();
+					}
+				}
 				CorpseRemaining = CorpseLifespanSeconds; // 动画播完，进入留尸期（保持倒地姿势躺 5s）
 			}
 		}
@@ -289,22 +321,39 @@ UAnimSingleNodeInstance* ACyberEnemyAIController::GetSingleNodeAnim() const
 
 void ACyberEnemyAIController::PlayOneShot(UAnimationAsset* Anim)
 {
-	// 只对单节点步态的怪生效（哨兵走 ABP，不在此播灰盒动作）；动作未接或上一发没播完则跳过。
-	// 传蒙太奇时引擎走原生 Montage_Play 分支（单节点实例自带蒙太奇预览槽），生效帧通知照常触发
-	UAnimSingleNodeInstance* SingleNode = GetSingleNodeAnim();
-	if (!SingleNode || !Anim || !LocomotionBlendSpace || ActionRemaining > 0.f)
+	if (!Anim || ActionRemaining > 0.f)
 	{
 		return;
 	}
 
-	SingleNode->SetAnimationAsset(Anim, false, 1.f);
-	SingleNode->SetPlaying(true);
-	ActionRemaining = Anim->GetPlayLength() + 0.05f;
+	// 单节点模式（四怪灰盒步态）：SetAnimationAsset 直播（AnimSequence/BlendSpace；蒙太奇走原生 Montage_Play 分支）
+	if (UAnimSingleNodeInstance* SingleNode = GetSingleNodeAnim())
+	{
+		if (!LocomotionBlendSpace)
+		{
+			return;
+		}
+		SingleNode->SetAnimationAsset(Anim, false, 1.f);
+		SingleNode->SetPlaying(true);
+		ActionRemaining = Anim->GetPlayLength() + 0.05f;
+		return;
+	}
+
+	// ABP 模式（审计官正式 AnimBP）：蒙太奇走 AnimInstance 原生 Montage_Play（生效帧通知照常触发）
+	if (UAnimMontage* Montage = Cast<UAnimMontage>(Anim))
+	{
+		USkeletalMeshComponent* EnemyMesh = GetEnemyMesh();
+		UAnimInstance* AnimInst = EnemyMesh ? EnemyMesh->GetAnimInstance() : nullptr;
+		if (AnimInst && AnimInst->Montage_Play(Montage, 1.f) > 0.f)
+		{
+			ActionRemaining = Montage->GetPlayLength() + 0.05f;
+		}
+	}
 }
 
 void ACyberEnemyAIController::HandleAttackHit(float HitRange, int32 Damage, bool bIsAOE, float AoeRadius, bool bIsGrab)
 {
-	// 攻击生效帧结算（蒙太奇通知回调）：对当前目标按距离判定，命中只打日志（玩家侧接伤害）
+	// 攻击生效帧结算（蒙太奇通知回调）：对当前目标按距离判定，命中后调 BPI_Damageable 真实扣血
 	AActor* Target = CurrentTarget.Get();
 	if (!Target || !GetPawn())
 	{
@@ -316,8 +365,11 @@ void ACyberEnemyAIController::HandleAttackHit(float HitRange, int32 Damage, bool
 	const float Range = bIsAOE ? AoeRadius : HitRange;
 	if (Dist <= Range)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 攻击命中 %s（距离 %.0f ≤ %.0f%s）造成 %d 点伤害 → 待玩家侧接伤害"),
-			*GetNameSafe(GetPawn()), *GetNameSafe(Target), Dist, Range, bIsAOE ? TEXT("，AOE") : TEXT(""), Damage);
+		// 怪→玩家真实伤害：目标实现了 BPI_Damageable 就真扣血；没实现（当前玩家 Pawn 未挂血量系统）保持日志
+		const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Target, Damage, GetPawn());
+		UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 攻击命中 %s（距离 %.0f ≤ %.0f%s）造成 %d 点伤害 → %s"),
+			*GetNameSafe(GetPawn()), *GetNameSafe(Target), Dist, Range, bIsAOE ? TEXT("，AOE") : TEXT(""), Damage,
+			bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
 	}
 	else
 	{
@@ -385,6 +437,21 @@ void ACyberEnemyAIController::Die()
 		SingleNode->SetAnimationAsset(DeathAnim, false, 1.f);
 		SingleNode->SetPlaying(true);
 		ActionRemaining = DeathAnim->GetPlayLength() + 0.05f;
+	}
+	else if (UAnimMontage* DeathMontage = Cast<UAnimMontage>(DeathAnim))
+	{
+		// ABP 模式：死亡蒙太奇走 Montage_Play，播完 Tick 停动画定格末帧
+		USkeletalMeshComponent* EnemyMesh = GetEnemyMesh();
+		UAnimInstance* AnimInst = EnemyMesh ? EnemyMesh->GetAnimInstance() : nullptr;
+		if (AnimInst && AnimInst->Montage_Play(DeathMontage, 1.f) > 0.f)
+		{
+			ActionRemaining = DeathMontage->GetPlayLength() + 0.05f;
+			bDeathMontagePlaying = true;
+		}
+		else
+		{
+			CorpseRemaining = CorpseLifespanSeconds;
+		}
 	}
 	else
 	{
