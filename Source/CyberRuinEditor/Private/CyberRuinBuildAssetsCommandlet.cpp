@@ -1050,6 +1050,44 @@ int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/swarm/swarm_move"));
 	DumpMeshSize(TEXT("/Game/Hong/Auditor/Catwalk_Idle_02"));
 
+	// L_Test_AI 已摆实例的真实状态（实例固化的 mesh/scale 是否跟上了新 CDO）
+	{
+		const TCHAR* InstancePaths[] = {
+			TEXT("/Game/__ExternalActors__/XuTang/L_Test_AI/0/4H/KSAH532OP3GLFS7WMIVNSK"), // 审计官
+		};
+		for (const TCHAR* PkgPath : InstancePaths)
+		{
+			UPackage* Pkg = LoadPackage(nullptr, PkgPath, LOAD_None);
+			if (!Pkg)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("[Probe] 实例包加载失败: %s"), PkgPath);
+				continue;
+			}
+			for (TObjectIterator<AActor> It; It; ++It)
+			{
+				AActor* Placed = *It;
+				if (Placed->GetOutermost() != Pkg)
+				{
+					continue;
+				}
+				UE_LOG(LogTemp, Display, TEXT("[Probe] 实例 %s（类 %s）"),
+					*Placed->GetName(), *Placed->GetClass()->GetName());
+				TInlineComponentArray<USkeletalMeshComponent*> Meshes(Placed);
+				for (const USkeletalMeshComponent* PlacedMesh : Meshes)
+				{
+					UE_LOG(LogTemp, Display, TEXT("[Probe]   实例 mesh=%s scale=%.2f 相对Z=%.1f"),
+						*GetNameSafe(PlacedMesh->GetSkeletalMeshAsset()),
+						PlacedMesh->GetRelativeScale3D().X,
+						PlacedMesh->GetRelativeLocation().Z);
+				}
+				if (Meshes.Num() == 0)
+				{
+					UE_LOG(LogTemp, Display, TEXT("[Probe]   实例无骨骼网格体组件"));
+				}
+			}
+		}
+	}
+
 	UE_LOG(LogTemp, Display, TEXT("[Probe] ===== 依赖探查完成 ====="));
 	return 0;
 }
