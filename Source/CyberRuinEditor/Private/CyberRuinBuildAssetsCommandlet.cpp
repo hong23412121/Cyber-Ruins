@@ -833,7 +833,8 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 			}
 
 			// 对齐胶囊体：优先读队友视觉壳 BP 里调好的 Mesh 相对变换（Chen 模型的正确 Z 下沉 + 朝向），
-			// 没给来源 BP 则回退模板角色 BP_ThirdPersonCharacter 的变换（Manny 基线）
+			// 没给来源 BP 用通用公式：模型底部贴胶囊底部（适配原点在脚底/在模型中心的两种导入习惯——
+			// Catwalk 审计官原点在模型中心 Z[-12,12]，Manny/Chen 原点在脚底 Z[0,H]，公式两者通吃）
 			FVector MeshRelativeLocation = FVector::ZeroVector;
 			FRotator MeshRelativeRotation = FRotator::ZeroRotator;
 			const bool bHasTransform = !MeshTransformSourceBP.IsEmpty()
@@ -841,17 +842,12 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 				: false;
 			if (!bHasTransform)
 			{
-				if (UBlueprint* TemplateCharBP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/ThirdPerson/Blueprints/BP_ThirdPersonCharacter.BP_ThirdPersonCharacter")))
-				{
-					if (const ACharacter* TemplateCDO = Cast<ACharacter>(TemplateCharBP->GeneratedClass->GetDefaultObject()))
-					{
-						if (const USkeletalMeshComponent* TemplateMesh = TemplateCDO->GetMesh())
-						{
-							MeshRelativeLocation = TemplateMesh->GetRelativeLocation();
-							MeshRelativeRotation = TemplateMesh->GetRelativeRotation();
-						}
-					}
-				}
+				const float CapsuleHalf = EnemyCharCDO->GetCapsuleComponent()
+					? EnemyCharCDO->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight() : 88.f;
+				const FBoxSphereBounds MeshBounds = MeshToBake->GetBounds();
+				const float MeshBottom = (MeshBounds.Origin.Z - MeshBounds.BoxExtent.Z) * FMath::Max(MeshScale, 0.1f);
+				MeshRelativeLocation = FVector(0.f, 0.f, -CapsuleHalf - MeshBottom);
+				MeshRelativeRotation = FRotator(0.f, -90.f, 0.f); // 模板角色朝向（UE 惯例 -90° 偏转）
 			}
 			EnemyMesh->SetRelativeLocation(MeshRelativeLocation, false);
 			EnemyMesh->SetRelativeRotation(MeshRelativeRotation, false);
@@ -882,7 +878,7 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildSwarmDroneBlueprint()
 		return nullptr;
 	}
 
-	// CDO 烘焙正式外观：陈昊天 swarm 模型 + ABP_Swarm（找不到回退引擎立方体保可见性）
+	// CDO 烘焙正式外观：陈昊天 swarm 模型 + ABP_Swarm（找不到日志提示；模型主体偏小，×1.8 放大配 50cm 碰撞球）
 	if (ASwarmDrone* DroneCDO = Cast<ASwarmDrone>(DroneBP->GeneratedClass->GetDefaultObject()))
 	{
 		USkeletalMesh* SwarmMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/swarm/swarm_move"));
@@ -890,11 +886,15 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildSwarmDroneBlueprint()
 		if (SwarmMesh && DroneCDO->Mesh)
 		{
 			DroneCDO->Mesh->SetSkeletalMesh(SwarmMesh, false);
+			DroneCDO->Mesh->SetRelativeScale3D(FVector(1.8f));
+			// swarm 模型几何悬空（包围盒 Z[59,170]，原点在模型下方）：把模型中心拉回 Actor 原点，
+			// 否则视觉主体悬在无人机碰撞球上方 1m 处
+			DroneCDO->Mesh->SetRelativeLocation(FVector(0.f, 0.f, -SwarmMesh->GetBounds().Origin.Z * 1.8f), false);
 			if (SwarmABP && SwarmABP->GeneratedClass)
 			{
 				DroneCDO->Mesh->SetAnimInstanceClass(Cast<UClass>(SwarmABP->GeneratedClass));
 			}
-			UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] BP_Drone 换装陈昊天 swarm 模型%s"),
+			UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] BP_Drone 换装陈昊天 swarm 模型 ×1.8（中心对齐 Actor）%s"),
 				SwarmABP ? TEXT(" + ABP_Swarm") : TEXT("（ABP_Swarm 缺失，无动画）"));
 		}
 		else
@@ -982,6 +982,33 @@ namespace
 			UE_LOG(LogTemp, Display, TEXT("[Probe]   [%d] %s"), i, *Enum->GetNameStringByIndex(i));
 		}
 	}
+
+	/** 探查辅助：打印 SkeletalMesh 真实体型（根骨骼 bind Z 是比例铁证：180cm 人形髋部 ≈90-100，24cm 比例 ≈12） */
+	void DumpMeshSize(const FString& MeshPath)
+	{
+		USkeletalMesh* Mesh = LoadObject<USkeletalMesh>(nullptr, *MeshPath);
+		if (!Mesh)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Probe] 网格体加载失败: %s"), *MeshPath);
+			return;
+		}
+		const FBoxSphereBounds& Bounds = Mesh->GetBounds();
+		float RootBindZ = -1.f;
+		FString RootBoneName;
+		{
+			const FReferenceSkeleton& RefSkel = Mesh->GetRefSkeleton();
+			const TArray<FTransform>& RawPose = RefSkel.GetRefBonePose();
+			if (RawPose.Num() > 0)
+			{
+				RootBindZ = RawPose[0].GetTranslation().Z;
+				RootBoneName = RefSkel.GetBoneName(0).ToString();
+			}
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Probe] %s: 包围盒高 %.0fcm（原点Z %.1f，Z范围[%.0f, %.0f]）根骨骼 %s bindZ=%.1f"),
+			*Mesh->GetName(), Bounds.BoxExtent.Z * 2.0, Bounds.Origin.Z,
+			Bounds.Origin.Z - Bounds.BoxExtent.Z, Bounds.Origin.Z + Bounds.BoxExtent.Z,
+			*RootBoneName, RootBindZ);
+	}
 }
 
 int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
@@ -1013,6 +1040,15 @@ int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
 	// 物资系统（审计官偷遗物钩子的目标侧）
 	DumpClassDeps(TEXT("/Game/XuTang/Items/BP_InventoryComponent.BP_InventoryComponent_C"));
 	DumpClassDeps(TEXT("/Game/XuTang/Items/BPI_LootInteractable.BPI_LootInteractable_C"));
+
+	// 网格体真实体型（换皮比例校准：根骨骼 bind Z 判导入单位是否出错）
+	DumpMeshSize(TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple"));
+	DumpMeshSize(TEXT("/Game/Chen/Monsters/sentry/sentry_body"));
+	DumpMeshSize(TEXT("/Game/Chen/Monsters/predator/predator_walk"));
+	DumpMeshSize(TEXT("/Game/Chen/Monsters/arbiter/arbiter_move"));
+	DumpMeshSize(TEXT("/Game/Chen/Monsters/glitch/glitch_walk"));
+	DumpMeshSize(TEXT("/Game/Chen/Monsters/swarm/swarm_move"));
+	DumpMeshSize(TEXT("/Game/Hong/Auditor/Catwalk_Idle_02"));
 
 	UE_LOG(LogTemp, Display, TEXT("[Probe] ===== 依赖探查完成 ====="));
 	return 0;
@@ -1081,7 +1117,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 420.f, false, TEXT("Predator"), FColor(255, 70, 0), 0.85f, ProwlBS, PredatorMesh, nullptr, TEXT("/Game/Chen/Monsters/predator/BP_Predator"));
+	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 420.f, false, TEXT("Predator"), FColor(255, 70, 0), 1.0f, ProwlBS, PredatorMesh, nullptr, TEXT("/Game/Chen/Monsters/predator/BP_Predator"));
 	if (!PredatorPawn || !SaveAsset(PredatorPawn))
 	{
 		return 1;
@@ -1113,7 +1149,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* ArbiterPawn = BuildEnemyPawn(ArbiterAIC, TEXT("BP_Enemy_Arbiter"), 0.f, false, TEXT("Arbiter"), FColor(0, 150, 255), 1.3f, PlodBS, ArbiterMesh, nullptr, TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter"));
+	UBlueprint* ArbiterPawn = BuildEnemyPawn(ArbiterAIC, TEXT("BP_Enemy_Arbiter"), 0.f, false, TEXT("Arbiter"), FColor(0, 150, 255), 1.0f, PlodBS, ArbiterMesh, nullptr, TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter"));
 	if (!ArbiterPawn || !SaveAsset(ArbiterPawn))
 	{
 		return 1;
@@ -1180,7 +1216,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 0.f, false, TEXT("Auditor"), FColor(220, 0, 255), 1.55f, nullptr, AuditorMesh, AuditorAnimClass);
+	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 0.f, false, TEXT("Auditor"), FColor(220, 0, 255), 7.5f, nullptr, AuditorMesh, AuditorAnimClass);
 	if (!AuditorPawn || !SaveAsset(AuditorPawn))
 	{
 		return 1;
@@ -1213,7 +1249,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 0.f, false, TEXT("Glitch"), FColor(0, 255, 255), 0.9f, StaggerBS, GlitchMesh, nullptr, TEXT("/Game/Chen/Monsters/glitch/BP_Glitch"));
+	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 0.f, false, TEXT("Glitch"), FColor(0, 255, 255), 1.0f, StaggerBS, GlitchMesh, nullptr, TEXT("/Game/Chen/Monsters/glitch/BP_Glitch"));
 	if (!GlitchPawn || !SaveAsset(GlitchPawn))
 	{
 		return 1;
