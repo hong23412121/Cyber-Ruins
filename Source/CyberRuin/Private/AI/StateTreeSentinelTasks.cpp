@@ -12,7 +12,7 @@
 namespace
 {
 	/** 寻路组件当前是否在移动 */
-	bool IsMoveActive(AAIController* AI)
+	bool IsSentinelMoveActive(AAIController* AI)
 	{
 		return AI && AI->GetPathFollowingComponent()
 			&& AI->GetPathFollowingComponent()->GetStatus() == EPathFollowingStatus::Moving;
@@ -126,7 +126,7 @@ EStateTreeRunStatus FStateTreePatrolMoveTask::Tick(FStateTreeExecutionContext& C
 	}
 
 	// 走完了（或这次目标走不通）→ 取下一个点继续：坏点自动跳过，巡逻自愈
-	if (!IsMoveActive(AI))
+	if (!IsSentinelMoveActive(AI))
 	{
 		UPatrolRouteComponent* Route = AI->GetPawn()->FindComponentByClass<UPatrolRouteComponent>();
 		if (!Route)
@@ -196,7 +196,7 @@ EStateTreeRunStatus FStateTreeChaseTargetTask::Tick(FStateTreeExecutionContext& 
 		return EStateTreeRunStatus::Failed;
 	}
 
-	if (Target != InstanceData.LastTarget || !IsMoveActive(InstanceData.AIController))
+	if (Target != InstanceData.LastTarget || !IsSentinelMoveActive(InstanceData.AIController))
 	{
 		InstanceData.LastTarget = Target;
 		InstanceData.AIController->MoveToActor(Target, InstanceData.AcceptanceRadius);
@@ -323,11 +323,14 @@ EStateTreeRunStatus FStateTreeMeleeAttackTask::Tick(FStateTreeExecutionContext& 
 		{
 			InstanceData.bStruck = true;
 			const float Dist = FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), Target->GetActorLocation());
-			if (Dist <= InstanceData.HitRange)
-			{
-				UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 挥击命中 %s（距离 %.0f ≤ %.0f）→ 待玩家侧接伤害"),
-					*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.HitRange);
-			}
+		if (Dist <= InstanceData.HitRange)
+		{
+			// 怪→玩家真实伤害：目标实现 BPI_Damageable 就真扣血，否则保持日志（玩家侧血量系统就绪自动闭环）
+			const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Target, InstanceData.Damage, EnemyAIC->GetPawn());
+			UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 挥击命中 %s（距离 %.0f ≤ %.0f）造成 %d 点伤害 → %s"),
+				*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.HitRange, InstanceData.Damage,
+				bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
+		}
 			else
 			{
 				UE_LOG(LogTemp, Display, TEXT("[Attack] %s 挥击落空（%s 已拉开 %.0f > %.0f）"),

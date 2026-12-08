@@ -28,4 +28,18 @@ public:
 	 *  注意：参数 2/3 不带默认值（输出参数在后，C++ 禁止默认参数后跟无默认参数）；BP 调用方显式传 450 / 60 */
 	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI")
 	static bool GetFlankPoint(const AActor* Target, float FlankDistance, float SampleArcDegrees, FVector& OutPoint);
+
+	/**
+	 * 怪→玩家真实伤害：反射调 BPI_Damageable.ApplyDamage(Amount, Causer)（BP_BaseCharacter 已实现真实扣血）。
+	 * 返回 false = 目标未实现伤害接口（当前玩家 Pawn 还没挂 BP_BaseCharacter 血量系统，保持日志等玩家侧就绪自动闭环）。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI")
+	static bool ApplyDamageToActor(AActor* Target, float Amount, AActor* Causer);
+
+	/**
+	 * 审计官勾取臂偷取：反射读目标 Pawn 的 BP_InventoryComponent → 遍历 Items（ST_InventoryItem{ItemData,Quantity}）
+	 * 找总价值（DA_LootItemBase.Value × Quantity）最高的一件 → 调 RemoveItem 移除。返回被偷遗物名（空 = 目标没背包/背包空）。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI")
+	static FName StealMostValuableItem(APawn* Target);
 };

@@ -111,6 +111,10 @@ struct CYBERRUIN_API FStateTreePredatorBackstabTaskInstanceData
 	/** 背刺距离上限(cm)，方案 §11.3 初值 160 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float BackstabRange = 160.f;
+
+	/** 背刺伤害（对玩家）：玩家基准 100 血 + 100 盾——刺客大伤害 35/次（3 次破盾） */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	int32 Damage = 35;
 };
 
 /**
