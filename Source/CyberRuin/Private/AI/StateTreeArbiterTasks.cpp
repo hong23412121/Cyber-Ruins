@@ -1,5 +1,6 @@
 #include "AI/StateTreeArbiterTasks.h"
 
+#include "AI/CyberAIFunctionLibrary.h"
 #include "AI/CyberEnemyAIController.h"
 #include "AIController.h"
 #include "Engine/World.h"
@@ -9,7 +10,7 @@
 
 namespace
 {
-	bool IsMoveActive(AAIController* AI)
+	bool IsArbiterMoveActive(AAIController* AI)
 	{
 		return AI && AI->GetPathFollowingComponent()
 			&& AI->GetPathFollowingComponent()->GetStatus() == EPathFollowingStatus::Moving;
@@ -63,7 +64,7 @@ EStateTreeRunStatus FStateTreeArbiterGuardTask::Tick(FStateTreeExecutionContext&
 	if (FVector::Dist2D(PawnLoc, EnemyAIC->HomeLocation) > InstanceData.ReturnDistance)
 	{
 		EnemyAIC->ClearFocus(EAIFocusPriority::Gameplay);
-		if (!IsMoveActive(EnemyAIC))
+		if (!IsArbiterMoveActive(EnemyAIC))
 		{
 			EnemyAIC->MoveToLocation(EnemyAIC->HomeLocation, 100.f, true, true, true);
 		}
@@ -86,8 +87,11 @@ EStateTreeRunStatus FStateTreeArbiterGuardTask::Tick(FStateTreeExecutionContext&
 			// 距离命中判定（主角方距离击中判定的怪侧来源）：出膛瞬间超出 FireHitRange 即落空
 			if (Dist <= InstanceData.FireHitRange)
 			{
-				UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 开火命中 %s（距离 %.0f ≤ %.0f，盾未破不追击）→ 待玩家侧接伤害"),
-					*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.FireHitRange);
+				// 怪→玩家真实伤害：目标实现 BPI_Damageable 就真扣血，否则保持日志（玩家侧血量系统就绪自动闭环）
+				const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Target, InstanceData.FireDamage, EnemyAIC->GetPawn());
+				UE_LOG(LogTemp, Warning, TEXT("[Attack] %s 开火命中 %s（距离 %.0f ≤ %.0f，盾未破不追击）造成 %d 点伤害 → %s"),
+					*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Dist, InstanceData.FireHitRange, InstanceData.FireDamage,
+					bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
 			}
 			else
 			{
