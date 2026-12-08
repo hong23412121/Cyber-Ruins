@@ -197,6 +197,10 @@ struct CYBERRUIN_API FStateTreeMeleeAttackTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float HitRange = 220.f;
 
+	/** 单次命中伤害（对玩家）：玩家基准 100 血 + 100 盾——哨兵 12/刀，审计官在资产里设 20 */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	int32 Damage = 12;
+
 	/** 出招延迟(s)：进入攻击后隔多久做命中判定（对上动画打击点） */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float StrikeDelay = 0.35f;
