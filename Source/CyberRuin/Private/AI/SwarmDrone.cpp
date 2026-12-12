@@ -1,7 +1,7 @@
 #include "AI/SwarmDrone.h"
 
+#include "Components/SkeletalMeshComponent.h"
 #include "Components/SphereComponent.h"
-#include "Components/StaticMeshComponent.h"
 
 ASwarmDrone::ASwarmDrone()
 {
@@ -14,7 +14,8 @@ ASwarmDrone::ASwarmDrone()
 	Sphere->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Block); // sweep 防穿墙
 	SetRootComponent(Sphere);
 
-	Mesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Mesh"));
+	// 骨骼网格体（陈昊天 swarm 模型 + ABP_Swarm 由 commandlet 烘焙；灰盒期曾是静态立方体）
+	Mesh = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("Mesh"));
 	Mesh->SetupAttachment(Sphere);
 	Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 }

@@ -105,6 +105,12 @@ bool FStateTreeTargetInRangeCondition::TestCondition(FStateTreeExecutionContext&
 	return FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), EnemyAIC->CurrentTarget->GetActorLocation()) <= InstanceData.Range;
 }
 
+bool FStateTreeRandomChanceCondition::TestCondition(FStateTreeExecutionContext& Context) const
+{
+	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	return FMath::FRand() < FMath::Clamp(InstanceData.Chance, 0.f, 1.f);
+}
+
 bool FStateTreeAttackReadyCondition::TestCondition(FStateTreeExecutionContext& Context) const
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);

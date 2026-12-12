@@ -10,14 +10,14 @@
 
 namespace
 {
-	bool IsMoveActive(AAIController* AI)
+	bool IsPredatorMoveActive(AAIController* AI)
 	{
 		return AI && AI->GetPathFollowingComponent()
 			&& AI->GetPathFollowingComponent()->GetStatus() == EPathFollowingStatus::Moving;
 	}
 
 	/** 环带随机点：绕 Origin 的 [Inner, Outer] 半径环带取随机朝向点 */
-	FVector RandomRingPoint(const FVector& Origin, float Inner, float Outer)
+	FVector RandomPredatorRingPoint(const FVector& Origin, float Inner, float Outer)
 	{
 		const float Angle = FMath::FRandRange(0.f, 2.f * PI);
 		const float Radius = FMath::FRandRange(Inner, Outer);
@@ -57,11 +57,11 @@ EStateTreeRunStatus FStateTreePredatorRoamTask::Tick(FStateTreeExecutionContext&
 	}
 
 	// 到达/走不通 → 冷却半秒取下一个环带点继续游走（坏点自愈，永续漫游）
-	if (!IsMoveActive(AI) && World->GetTimeSeconds() - InstanceData.LastRequestTime > 0.5f)
+	if (!IsPredatorMoveActive(AI) && World->GetTimeSeconds() - InstanceData.LastRequestTime > 0.5f)
 	{
 		const ACyberEnemyAIController* EnemyAIC = Cast<ACyberEnemyAIController>(AI);
 		const FVector Origin = EnemyAIC ? EnemyAIC->HomeLocation : AI->GetPawn()->GetActorLocation();
-		const FVector Point = RandomRingPoint(Origin, InstanceData.RoamInnerRadius, InstanceData.RoamOuterRadius);
+		const FVector Point = RandomPredatorRingPoint(Origin, InstanceData.RoamInnerRadius, InstanceData.RoamOuterRadius);
 		AI->MoveToLocation(Point, 100.f, true, true, true);
 		InstanceData.LastRequestTime = World->GetTimeSeconds();
 	}
@@ -112,7 +112,7 @@ EStateTreeRunStatus FStateTreePredatorFlankTask::Tick(FStateTreeExecutionContext
 	}
 
 	// 到达绕后点 → 转背刺判定
-	if (!IsMoveActive(InstanceData.AIController.Get())
+	if (!IsPredatorMoveActive(InstanceData.AIController.Get())
 		&& FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), InstanceData.FlankPoint) <= InstanceData.AcceptanceRadius + 60.f)
 	{
 		UE_LOG(LogTemp, Display, TEXT("[掠食者] %s 已绕到目标背后，进背刺判定（距目标 %.0fcm、距绕后点 %.0fcm、绕后点=%s、掠食者=%s、目标朝向 %.0f°）"),
@@ -174,7 +174,7 @@ EStateTreeRunStatus FStateTreePredatorBackstabTask::Tick(FStateTreeExecutionCont
 	}
 
 	// 还在贴近途中；走完/走不动了才判定（防目标移动导致的反复重发把判定挤掉）
-	if (IsMoveActive(EnemyAIC))
+	if (IsPredatorMoveActive(EnemyAIC))
 	{
 		return EStateTreeRunStatus::Running;
 	}
@@ -190,9 +190,11 @@ EStateTreeRunStatus FStateTreePredatorBackstabTask::Tick(FStateTreeExecutionCont
 
 	if (bInRange && bBehind)
 	{
-		// 大伤害结算由 Gameplay 层挂钩（BPI_Damageable），测试期打日志 + 灰盒背刺动画
-		UE_LOG(LogTemp, Warning, TEXT("[掠食者] %s 背刺命中 %s！距离 %.0fcm"),
-			*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Distance);
+		// 背刺大伤害：目标实现 BPI_Damageable 就真扣血，否则保持日志（玩家侧血量系统就绪自动闭环）
+		const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Target, InstanceData.Damage, EnemyAIC->GetPawn());
+		UE_LOG(LogTemp, Warning, TEXT("[掠食者] %s 背刺命中 %s！距离 %.0fcm，造成 %d 点伤害 → %s"),
+			*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Distance, InstanceData.Damage,
+			bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
 		EnemyAIC->PlayPrimaryAction();
 		return EStateTreeRunStatus::Succeeded;
 	}
@@ -246,7 +248,7 @@ EStateTreeRunStatus FStateTreePredatorSpottedTask::Tick(FStateTreeExecutionConte
 
 	// 掉头撤离：沿"玩家→掠食者"方向再退 WanderRadius~2×WanderRadius（重取点时方向随位置刷新）。
 	// 原版围着玩家转圈游走，观感上就是"在离我不远的地方晃悠还不来偷背"——被看见的正确观感是逃走另找时机
-	if (!IsMoveActive(InstanceData.AIController.Get()) && World->GetTimeSeconds() - InstanceData.LastRequestTime > 0.5f)
+	if (!IsPredatorMoveActive(InstanceData.AIController.Get()) && World->GetTimeSeconds() - InstanceData.LastRequestTime > 0.5f)
 	{
 		const FVector AwayDir = (EnemyAIC->GetPawn()->GetActorLocation() - Target->GetActorLocation()).GetSafeNormal2D();
 		const FVector Point = EnemyAIC->GetPawn()->GetActorLocation()
