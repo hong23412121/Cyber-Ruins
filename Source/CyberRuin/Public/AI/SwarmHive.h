@@ -55,16 +55,31 @@ public:
 	ESwarmState CurrentState = ESwarmState::Idle;
 
 	UPROPERTY(EditAnywhere, Category = "蜂群")
-	float GuardRadius = 900.f; // 封锁范围
+	float GuardRadius = 4000.f; // 封锁范围（12-12 用户定稿 4000：1800 出圈即折返观感"追一段就跑"）
 
 	UPROPERTY(EditAnywhere, Category = "蜂群")
-	float EngageSpeed = 700.f; // 追玩家速度
+	float EngageSpeed = 1400.f; // 追玩家速度
 
 	UPROPERTY(EditAnywhere, Category = "蜂群")
-	float IdleSpeed = 300.f; // 盘旋速度
+	float IdleSpeed = 600.f; // 盘旋速度
 
 	UPROPERTY(EditAnywhere, Category = "蜂群")
-	float SeparationRadius = 130.f;
+	float SeparationRadius = 260.f;
+
+	/** 无人机撞击伤害（对玩家）：12-13 削峰 5→2（每机独立 3s 冷却，见下） */
+	UPROPERTY(EditAnywhere, Category = "蜂群")
+	float DroneHitDamage = 2.f;
+
+	/** 无人机撞击判定半径(cm)：机身到玩家胶囊中心。
+	 * 12-13 修 300→450：转向目标在头顶 +160cm，Boids 分离把 16 只摊成水平半径 ~300+ 的转圈轨道，
+	 * 300 判定窗换算水平只有 ~254——稳定轨道永远够不着 = "进场打几下然后只转圈不打" */
+	UPROPERTY(EditAnywhere, Category = "蜂群")
+	float DroneHitRadius = 450.f;
+
+	/** 无人机撞击冷却(s)：每机独立。12-13 数值削峰定稿：单发 5→2 + 冷却 1→3s
+	 * （原 5×16只×1s = 80/秒融化；现最坏 ~10.7/秒、典型 ~5/秒，持续被蜇但跑得掉） */
+	UPROPERTY(EditAnywhere, Category = "蜂群")
+	float DroneHitCooldown = 3.f;
 
 	UPROPERTY(EditAnywhere, Category = "蜂群")
 	float WallLookAhead = 160.f; // 避墙探测距离

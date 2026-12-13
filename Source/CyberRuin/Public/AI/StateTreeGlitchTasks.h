@@ -18,10 +18,10 @@ struct CYBERRUIN_API FStateTreeGlitchRoamTaskInstanceData
 
 	/** 漫游环带内径/外径(cm)：绕出生点（最深处守区）取随机点 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float RoamInnerRadius = 500.f;
+	float RoamInnerRadius = 1000.f;
 
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float RoamOuterRadius = 1200.f;
+	float RoamOuterRadius = 2400.f;
 
 	/** 到点后随机发呆时长上限(s)：0~此值随机——"行为更随机"的节奏来源 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
@@ -80,7 +80,7 @@ struct CYBERRUIN_API FStateTreeGlitchMeleeTaskInstanceData
 
 	/** 命中判定距离(cm)：出招后目标不超出此距离才算命中 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float HitRange = 220.f;
+	float HitRange = 500.f;
 
 	/** 单次命中伤害：对怪真实结算（TryReceiveHit 全链路），对玩家打日志待 Gameplay 层接 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")

@@ -87,16 +87,20 @@ EStateTreeRunStatus FStateTreePredatorFlankTask::EnterState(FStateTreeExecutionC
 		return EStateTreeRunStatus::Failed;
 	}
 
-	FVector Point;
-	if (!UCyberAIFunctionLibrary::GetFlankPoint(EnemyAIC->CurrentTarget, InstanceData.FlankDistance, InstanceData.SampleArcDegrees, Point))
+	// 取点失败不再 Failed（OnStateCompleted 不分成败，Failed 会兜进背刺空冲——12-13 日志实锤）：
+	// 标记无效 + Running，Tick 按 RepathInterval 重试，取到点立刻出发；期间目标丢失走 EnemyLost 转换
+	InstanceData.bFlankPointValid = UCyberAIFunctionLibrary::GetFlankPoint(
+		EnemyAIC->CurrentTarget, InstanceData.FlankDistance, InstanceData.SampleArcDegrees, InstanceData.FlankPoint);
+	if (!InstanceData.bFlankPointValid)
 	{
-		UE_LOG(LogTemp, Display, TEXT("[掠食者] %s 绕后取点失败（背后全被挡），回索敌漫游"), *GetNameSafe(EnemyAIC->GetPawn()));
-		return EStateTreeRunStatus::Failed;
+		UE_LOG(LogTemp, Display, TEXT("[掠食者] %s 绕后取点失败（背后无导航网格），原地每 %.1fs 重试"),
+			*GetNameSafe(EnemyAIC->GetPawn()), InstanceData.RepathInterval);
 	}
-
-	InstanceData.FlankPoint = Point;
 	InstanceData.LastRepathTime = World->GetTimeSeconds();
-	EnemyAIC->MoveToLocation(Point, InstanceData.AcceptanceRadius, true, true, true);
+	if (InstanceData.bFlankPointValid)
+	{
+		EnemyAIC->MoveToLocation(InstanceData.FlankPoint, InstanceData.AcceptanceRadius, true, true, true);
+	}
 	return EStateTreeRunStatus::Running;
 }
 
@@ -111,8 +115,9 @@ EStateTreeRunStatus FStateTreePredatorFlankTask::Tick(FStateTreeExecutionContext
 		return EStateTreeRunStatus::Failed;
 	}
 
-	// 到达绕后点 → 转背刺判定
-	if (!IsPredatorMoveActive(InstanceData.AIController.Get())
+	// 到达绕后点 → 转背刺判定（只在持有本次有效绕后点时判到达，防取样失败后拿旧点误判）
+	if (InstanceData.bFlankPointValid
+		&& !IsPredatorMoveActive(InstanceData.AIController.Get())
 		&& FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), InstanceData.FlankPoint) <= InstanceData.AcceptanceRadius + 60.f)
 	{
 		UE_LOG(LogTemp, Display, TEXT("[掠食者] %s 已绕到目标背后，进背刺判定（距目标 %.0fcm、距绕后点 %.0fcm、绕后点=%s、掠食者=%s、目标朝向 %.0f°）"),
@@ -125,14 +130,17 @@ EStateTreeRunStatus FStateTreePredatorFlankTask::Tick(FStateTreeExecutionContext
 		return EStateTreeRunStatus::Succeeded;
 	}
 
-	// 目标在动，按间隔刷新绕后点跟随
+	// 按间隔刷新绕后点跟随（取样失败也在此重试：背后没导航网格时原地等，取到点立刻出发）
 	if (World->GetTimeSeconds() - InstanceData.LastRepathTime >= InstanceData.RepathInterval)
 	{
-		FVector Point;
-		if (UCyberAIFunctionLibrary::GetFlankPoint(Target, InstanceData.FlankDistance, InstanceData.SampleArcDegrees, Point))
+		if (UCyberAIFunctionLibrary::GetFlankPoint(Target, InstanceData.FlankDistance, InstanceData.SampleArcDegrees, InstanceData.FlankPoint))
 		{
-			InstanceData.FlankPoint = Point;
-			EnemyAIC->MoveToLocation(Point, InstanceData.AcceptanceRadius, true, true, true);
+			InstanceData.bFlankPointValid = true;
+			EnemyAIC->MoveToLocation(InstanceData.FlankPoint, InstanceData.AcceptanceRadius, true, true, true);
+		}
+		else
+		{
+			InstanceData.bFlankPointValid = false;
 		}
 		InstanceData.LastRepathTime = World->GetTimeSeconds();
 	}
@@ -143,7 +151,7 @@ EStateTreeRunStatus FStateTreePredatorFlankTask::Tick(FStateTreeExecutionContext
 
 FStateTreePredatorBackstabTask::FStateTreePredatorBackstabTask()
 {
-	bShouldCallTick = true;
+	bShouldCallTick = false;
 	bShouldCopyBoundPropertiesOnTick = false;
 	bShouldCopyBoundPropertiesOnExitState = false;
 }
@@ -153,59 +161,39 @@ EStateTreeRunStatus FStateTreePredatorBackstabTask::EnterState(FStateTreeExecuti
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
 	ACyberEnemyAIController* EnemyAIC = Cast<ACyberEnemyAIController>(InstanceData.AIController.Get());
 	AActor* Target = EnemyAIC ? EnemyAIC->CurrentTarget.Get() : nullptr;
-	if (!EnemyAIC || !Target)
+	UWorld* World = EnemyAIC ? EnemyAIC->GetWorld() : nullptr;
+	if (!EnemyAIC || !Target || !EnemyAIC->GetPawn() || !World)
 	{
 		return EStateTreeRunStatus::Failed;
 	}
 
-	// 从绕后点（目标背后 450cm）直冲目标，贴到背刺距离的 3/4 处开始判定
-	EnemyAIC->MoveToActor(Target, InstanceData.BackstabRange * 0.75f);
-	return EStateTreeRunStatus::Running;
-}
-
-EStateTreeRunStatus FStateTreePredatorBackstabTask::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
-{
-	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
-	ACyberEnemyAIController* EnemyAIC = Cast<ACyberEnemyAIController>(InstanceData.AIController.Get());
-	AActor* Target = EnemyAIC ? EnemyAIC->CurrentTarget.Get() : nullptr;
-	if (!EnemyAIC || !Target || !EnemyAIC->GetPawn())
-	{
-		return EStateTreeRunStatus::Failed;
-	}
-
-	// 还在贴近途中；走完/走不动了才判定（防目标移动导致的反复重发把判定挤掉）
-	if (IsPredatorMoveActive(EnemyAIC))
-	{
-		return EStateTreeRunStatus::Running;
-	}
+	// 12-13 用户定稿：废弃"绕后取点→冲刺"流程——识别到人直接追击，进圈即刺。
+	// 原流程绕到目标背后 22.5m 再冲刺 30m，耗时远超直接攻击，且冲刺请求被目标移动掐断 = "贴身距离不够"循环
+	InstanceData.AIController->StopMovement();
+	InstanceData.AIController->SetFocus(Target);
 
 	const FVector Offset = EnemyAIC->GetPawn()->GetActorLocation() - Target->GetActorLocation();
 	const float Distance = Offset.Size2D();
+	if (Distance > InstanceData.BackstabRange)
+	{
+		// 树级 TargetInRange 门槛兜底（正常进不来这里）
+		return EStateTreeRunStatus::Failed;
+	}
+
+	// 背后 110° 扇形（12-12 用户确认侧后可接受）：目标前向与"目标→掠食者"方向点积 < -cos55°≈-0.342
 	const FVector ToPredator = Offset.GetSafeNormal2D();
 	const FVector Facing = Target->GetActorForwardVector().GetSafeNormal2D();
 	const float Dot = FVector::DotProduct(Facing, ToPredator);
-	const bool bInRange = Distance <= InstanceData.BackstabRange;
-	// 背后 90° 扇形：目标前向与"目标→掠食者"方向夹角 > 45°（点积 < -cos45°）
-	const bool bBehind = Dot < -0.707f;
-
-	if (bInRange && bBehind)
-	{
-		// 背刺大伤害：目标实现 BPI_Damageable 就真扣血，否则保持日志（玩家侧血量系统就绪自动闭环）
-		const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Target, InstanceData.Damage, EnemyAIC->GetPawn());
-		UE_LOG(LogTemp, Warning, TEXT("[掠食者] %s 背刺命中 %s！距离 %.0fcm，造成 %d 点伤害 → %s"),
-			*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), Distance, InstanceData.Damage,
-			bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
-		EnemyAIC->PlayPrimaryAction();
-		return EStateTreeRunStatus::Succeeded;
-	}
-
-	UE_LOG(LogTemp, Display, TEXT("[掠食者] %s 贴近后背刺条件不满足（距离 %.0fcm、dot=%.2f、掠食者=%s、目标=%s、目标朝向 %.0f°、目标在动=%s），再绕一圈"),
-		*GetNameSafe(EnemyAIC->GetPawn()), Distance, Dot,
-		*EnemyAIC->GetPawn()->GetActorLocation().ToCompactString(),
-		*Target->GetActorLocation().ToCompactString(),
-		Target->GetActorRotation().Yaw,
-		Target->GetVelocity().Size() > 10.f ? TEXT("是") : TEXT("否"));
-	return EStateTreeRunStatus::Failed;
+	const bool bBackstab = Dot < -0.342f;
+	const int32 Damage = bBackstab ? InstanceData.Damage : FMath::Max(1, InstanceData.Damage / 2);
+	const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Target, Damage, EnemyAIC->GetPawn());
+	UE_LOG(LogTemp, Warning, TEXT("[掠食者] %s %s %s（距离 %.0fcm，dot=%.2f）造成 %d 点伤害 → %s"),
+		*GetNameSafe(EnemyAIC->GetPawn()), bBackstab ? TEXT("背刺命中") : TEXT("正面刺中"),
+		*GetNameSafe(Target), Distance, Dot, Damage,
+		bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
+	EnemyAIC->PlayPrimaryAction();
+	EnemyAIC->LastAttackTime = World->GetTimeSeconds(); // 冷却锚点：AttackReady 条件读
+	return EStateTreeRunStatus::Succeeded;
 }
 
 // ---------------- 被发现游走 ----------------

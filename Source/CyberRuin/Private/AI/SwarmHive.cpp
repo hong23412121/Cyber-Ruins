@@ -1,5 +1,6 @@
 #include "AI/SwarmHive.h"
 
+#include "AI/CyberAIFunctionLibrary.h"
 #include "AI/SwarmDrone.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Engine/World.h"
@@ -116,6 +117,31 @@ void ASwarmHive::Tick(float DeltaSeconds)
 		: Anchor + FVector(0.f, 0.f, HoverZ);
 
 	SteerAll(DeltaSeconds, Target, bEngage ? EngageSpeed : IdleSpeed);
+
+	// 无人机撞击伤害：Engage 时机身贴到玩家胶囊 → 真实扣血。
+	// 12-13 数值削峰定稿（用户：攻击要有但别超标）：单发 5→2 + 每机冷却 1→3s——
+	// 最坏 16 只全贴 ~10.7/秒、典型 ~5/秒，持续被蜇但跑得掉（原 5×16×1s = 80/秒融化）。
+	// 判定半径 450 覆盖转圈轨道（原 300 稳定轨道够不着 = "进场打几下然后只转圈不打"）；
+	// 击退方向用撞击的那只（原用锚点——被哪只撞就从哪只弹开）
+	if (bEngage && Player)
+	{
+		for (ASwarmDrone* Drone : Drones)
+		{
+			if (!Drone)
+			{
+				continue;
+			}
+			const float Dist = FVector::Dist(Drone->GetActorLocation(), Player->GetActorLocation());
+			if (Dist <= DroneHitRadius && World->TimeSeconds - Drone->LastHitTime >= DroneHitCooldown)
+			{
+				Drone->LastHitTime = World->TimeSeconds;
+				const bool bApplied = UCyberAIFunctionLibrary::ApplyDamageToActor(Player, DroneHitDamage, Drone);
+				UE_LOG(LogTemp, Warning, TEXT("[蜂群] %s 无人机撞击 %s（距离 %.0f ≤ %.0f）造成 %.0f 点伤害 → %s"),
+					*GetNameSafe(this), *GetNameSafe(Player), Dist, DroneHitRadius, DroneHitDamage,
+					bApplied ? TEXT("已调 ApplyDamage 真实扣血") : TEXT("目标未实现伤害接口，等待玩家侧血量系统"));
+			}
+		}
+	}
 }
 
 void ASwarmHive::SteerAll(float DeltaTime, const FVector& Target, float Speed)
