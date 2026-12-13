@@ -1282,7 +1282,9 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 		return 1;
 	}
 	// 12-13 实例归一定稿：体型烘进 BP（mesh 3.38 = 原 1.0×实例 3.38），胶囊统一哨兵有效尺寸 127.5/330
-	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 840.f, false, TEXT("Predator"), FColor(255, 70, 0), 3.38f, ProwlBS, PredatorMesh, nullptr, TEXT("/Game/Chen/Monsters/predator/BP_Predator"), false, 127.5f, 330.f);
+	// 12-13 用户定稿：掠食者趴姿本体仅 338cm 高，胶囊半高 330→170（胶囊顶贴身体顶）——
+	// 原统一 330 时上半截 322cm 全是空气：命中体积虚高、感知视线从空中发出
+	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 840.f, false, TEXT("Predator"), FColor(255, 70, 0), 3.38f, ProwlBS, PredatorMesh, nullptr, TEXT("/Game/Chen/Monsters/predator/BP_Predator"), false, 127.5f, 170.f);
 	if (!PredatorPawn || !SaveAsset(PredatorPawn))
 	{
 		return 1;
