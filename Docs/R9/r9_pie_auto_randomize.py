@@ -1,19 +1,21 @@
 r"""
-R9 PIE 自动重随机注册脚本 v2.7（方案 A：每次按 Play 自动重新摆位；多数量版 8箱+10物资）
+R9 PIE 自动重随机注册脚本 v3（真·三层版：每次按 Play 在【各层内】重新摆位）
 
 用法（Output Log 切 Python 模式，先停 PIE）：
   import runpy; runpy.run_path(r"D:\搜打撤\UE5_主角与物资_落地包\tools\r9_pie_auto_randomize.py")
 
-原理（v2 关键改动）：
-  注册一个编辑器帧回调。检测到 PIE 启动后，等 15 帧，在【游戏世界】里把已有的
-  8 箱 + 10 物资 + 红光柱移动到新随机采样的点位（v2.7 按用户要求加量）。
-  - 不用 spawn：UE 5.8 Python 没有 GameplayStatics.begin_deferred_actor_spawn_from_class，
-    v1 的 spawn 路径按 Play 必失败。改用移动现有 actor（set_actor_location），
-    只用已确认可用的 get_all_actors_of_class / set_actor_location。
-  - PIE 结束改动自动丢弃，不污染编辑器里保存的关卡；下一局 PIE 又从关卡复制一份干净状态。
-  - 前提：关卡里已摆好 8 箱 + 10 物资 + 红光 —— 必须先跑一次 r9_auto_place.py v9。
+v3 = v2.7 基础上按用户拍板「真·三层都要摆」改造：
+  - 上层 C1~C3 + G1~G4：在 PlayerStart 周围 z=6268 平地随机
+  - 中层 C4~C6 + G5~G7：在 Cube 地板中心 z=-3662 平地随机
+  - 下层 C7~C8 + G8~G10：在 Cube3 地板中心 z=-20762 平地随机
+  - 合计 8 箱 + 10 物资；光柱 Pole/Ball 1~8 按 C1~C8 配对跟随，开箱灭灯
+  - 每层各自射线过滤同层平地 + 最小间距 + 洗牌；层间不混
 
-⚠️ 只在编辑器 PIE 有效，打包成游戏后不生效（要打包生效需 C++ GameMode，方案 B）。
+原理同 v2：注册 Slate 帧回调，检测 PIE 进入后等 15 帧，在【游戏世界】移动已有
+actor 到新点位（不用 spawn：UE5.8 Python 无 begin_deferred_spawn）。
+PIE 结束改动自动丢弃、不污染关卡。前提：关卡里已摆好 8 箱+10 物资+红光（先跑 r9_auto_place.py v10）。
+
+⚠️ 只在编辑器 PIE 有效，打包后需 C++ GameMode（方案 B）。
 重注册：重复跑本脚本会先注销旧回调，不会堆叠。
 """
 import unreal
@@ -26,16 +28,33 @@ EAL = unreal.EditorAssetLibrary
 SL = unreal.SystemLibrary
 GS = unreal.GameplayStatics
 LOG = "[R9_PIE]"
+random.seed()
 
-# 摆位参数
-RINGS_M = (40, 90, 140, 190, 240)
-ANGLES_PER_RING = 16
+# ===== 三层配置（与 r9_auto_place.py v10 保持一致）=====
+LAYERS = [
+    {"key": "upper", "name": "外围", "use_ps": True,  "cx": -20000.0, "cy": 3400.0, "gz": 6268.0,
+     "rings": (40, 90, 140, 190, 240), "angles": 16, "boxes": 3, "items": 4},
+    {"key": "middle", "name": "核心", "use_ps": False, "cx": 1800.0, "cy": 3400.0, "gz": -3662.0,
+     "rings": (40, 90, 140), "angles": 16, "boxes": 3, "items": 3},
+    {"key": "lower", "name": "深处", "use_ps": False, "cx": 2900.0, "cy": 3400.0, "gz": -20762.0,
+     "rings": (40, 90, 140), "angles": 16, "boxes": 2, "items": 3},
+]
 MIN_GAP_CM = 350.0
-KEEP_BOXES = 8                     # v2.7：8 箱（旧版 5）
-KEEP_ITEMS = 10                    # v2.7：10 物资（旧版 6）
 POLE_HEIGHT_CM = 4000.0
 BALL_Z_OFFSET = 4050.0
 BEACON_PREFIX = "R9_Beacon"
+
+# label -> 层索引映射（由摆位脚本连续编号确定）
+def box_layer(i):    # i = C 编号-1 (0..7)
+    if i < 3: return 0
+    if i < 6: return 1
+    return 2
+
+
+def item_layer(i):   # i = G 编号-1 (0..9)
+    if i < 4: return 0
+    if i < 7: return 1
+    return 2
 
 
 def log(msg):
@@ -51,13 +70,10 @@ def diag():
         "get_pie_world": hasattr(EL, "get_game_world") or hasattr(EL, "get_pie_worlds"),
         "get_all_actors": hasattr(GS, "get_all_actors_of_class"),
         "set_actor_location": hasattr(unreal.Actor, "set_actor_location"),
-        "get_actor_location": hasattr(unreal.Actor, "get_actor_location"),
-        "get_actor_label": hasattr(unreal.Actor, "get_actor_label"),
         "register_tick": hasattr(unreal, "register_slate_post_tick_callback"),
     }
     for k, v in checks.items():
         log("API %s = %s" % (k, v))
-    return checks
 
 
 def get_pie_world():
@@ -84,7 +100,7 @@ def actors_of(world, cls):
         return []
 
 
-def trace_ground(world, x, y, z_ref, up=500.0, down=5000.0):
+def trace_ground(world, x, y, z_ref, up=500.0, down=3000.0):
     try:
         res = SL.line_trace_single(
             world,
@@ -107,23 +123,25 @@ def trace_ground(world, x, y, z_ref, up=500.0, down=5000.0):
         return None
 
 
-def sample_spots(world, px, py, pz, need):
-    g = trace_ground(world, px, py, pz, up=500.0, down=5000.0)
-    ground_z = g if g is not None else pz
-    log("ground Z: %.1f (%s)" % (ground_z, "raycast" if g is not None else "fallback"))
+def sample_layer(world, layer, need, ps_xy=None):
+    cx, cy, gz = layer["cx"], layer["cy"], layer["gz"]
+    if layer.get("use_ps") and ps_xy:
+        cx, cy = ps_xy
+    rings = layer["rings"]
+    angles = layer["angles"]
+    log("  sample LAYER %s center=(%.0f,%.0f) gz=%.0f need=%d" %
+        (layer["name"], cx, cy, gz, need))
     candidates = []
-    step = 360.0 / ANGLES_PER_RING
-    for ri, radius_m in enumerate(RINGS_M):
+    step = 360.0 / angles
+    for ri, radius_m in enumerate(rings):
         radius = float(radius_m * 100)
-        for k in range(ANGLES_PER_RING):
+        for k in range(angles):
             ang = math.radians(k * step + ri * (step / 2.0))
-            x = px + math.cos(ang) * radius
-            y = py + math.sin(ang) * radius
-            z = trace_ground(world, x, y, ground_z, up=500.0, down=3500.0)
+            x = cx + math.cos(ang) * radius
+            y = cy + math.sin(ang) * radius
+            z = trace_ground(world, x, y, gz, up=500.0, down=3000.0)
             candidates.append((x, y, z))
-    # v2.7.1：容差 400->60cm。台阶/墙垛顶面法线朝上但高出主地面 1m+，
-    # 400cm 容差把它们当平地 -> 箱子/光柱悬半空。只留真正同层的点。
-    good = [c for c in candidates if c[2] is not None and abs(c[2] - ground_z) < 60.0]
+    good = [c for c in candidates if c[2] is not None and abs(c[2] - gz) < 60.0]
     spaced = []
     for x, y, z in good:
         if all((x - sx) ** 2 + (y - sy) ** 2 >= MIN_GAP_CM ** 2 for sx, sy, _ in spaced):
@@ -139,16 +157,14 @@ def sample_spots(world, px, py, pz, need):
         best = max(candidates, key=lambda c: min(
             ((c[0] - sx) ** 2 + (c[1] - sy) ** 2) for sx, sy, _ in spots) if spots else 0)
         candidates.remove(best)
-        spots.append((best[0], best[1], ground_z))
+        spots.append((best[0], best[1], gz))
     random.shuffle(spots)
-    log("flat spots %d/%d, using %d" % (len(good), len(candidates) + len(good), min(need, len(spots))))
-    return spots[:need], ground_z
+    log("    flat %d/%d using %d" % (len(good), len(candidates) + len(good), min(need, len(spots))))
+    return spots[:need]
 
 
 def ensure_movable(actor):
-    """设组件 Mobility=Movable（UE Python 无 get_root_component，用属性访问）。
-       ⚠️ 绝不改碰撞！v2.5 曾对所有 actor 关碰撞，误伤箱子/物资导致按 E 无反应。
-       实测对齐成功靠的是 set_actor_location 的 teleport=True，Mobility 非必需。"""
+    """设组件 Mobility=Movable。⚠️ 绝不改碰撞（v2.5 曾误伤按 E）。"""
     if actor is None:
         return
     try:
@@ -176,32 +192,26 @@ def move_to(actor, x, y, z):
         return False
 
 
-def randomize(world):
-    log("=== PIE auto randomize v2.7 START ===")
+def label_num(actor):
+    lab = actor.get_actor_label()
+    digits = "".join(ch for ch in lab if ch.isdigit())
+    return int(digits) if digits else 0
 
-    px = py = pz = 0.0
-    found = False
+
+def randomize(world):
+    log("=== PIE auto randomize v3 (3 LAYERS) START ===")
+    ps_xy = None
     for a in actors_of(world, unreal.PlayerStart):
         l = a.get_actor_location()
-        px, py, pz = l.x, l.y, l.z
-        found = True
+        ps_xy = (l.x, l.y)
+        log("PlayerStart: (%.0f, %.0f)" % (l.x, l.y))
         break
-    if not found:
-        warn("PlayerStart not found in game world, abort")
-        return
-    log("PlayerStart: (%.0f, %.0f, %.0f)" % (px, py, pz))
 
-    need = KEEP_BOXES + KEEP_ITEMS
-    spots, gz = sample_spots(world, px, py, pz, need)
-
-    # v2.1：get_all_actors_of_class(蓝图 generated_class) 在 PIE 里匹配不到实例
-    #       （实测 found 0 boxes/items，但 unreal.Actor 遍历能找到 beacon）。
-    #       改为遍历全部 Actor，按类名字符串匹配 —— 与找 beacon 同源、已验证有效。
+    # 遍历全部 Actor，按类名/标签归类（PIE 里 get_all_actors_of_class 对蓝图匹配不到）
     boxes, items = [], []
     poles, balls = [], []
     loot_classes = {}
-    all_actors = actors_of(world, unreal.Actor)
-    for a in all_actors:
+    for a in actors_of(world, unreal.Actor):
         try:
             cn = a.get_class().get_name()
         except Exception:
@@ -210,7 +220,7 @@ def randomize(world):
             lab = a.get_actor_label()
         except Exception:
             lab = ""
-        if "Loot" in cn or "Beacon" in cn:
+        if "Loot" in cn:
             loot_classes[cn] = loot_classes.get(cn, 0) + 1
         if "BP_LootContainer" in cn:
             boxes.append(a)
@@ -222,7 +232,6 @@ def randomize(world):
             elif "_Ball" in lab:
                 balls.append(a)
     log("class scan: %s" % loot_classes)
-    # v2.7：箱子/物资也按 label 排序，与编辑器 v9 立的 Pole1..8 稳定配对
     boxes.sort(key=lambda a: a.get_actor_label())
     items.sort(key=lambda a: a.get_actor_label())
     poles.sort(key=lambda a: a.get_actor_label())
@@ -231,55 +240,68 @@ def randomize(world):
         (len(boxes), len(items), len(poles), len(balls)))
 
     if not boxes and not items:
-        warn("no loot actors in PIE world - run r9_auto_place.py v8 once in editor first")
+        warn("no loot actors in PIE world - run r9_auto_place.py v10 first")
         return
 
+    # 每层先采样好该层需要的点位（箱+物资）
+    layer_spots = {}
+    for li, layer in enumerate(LAYERS):
+        layer_spots[li] = sample_layer(world, layer, layer["boxes"] + layer["items"], ps_xy)
+    # 每层内部用一个游标分配
+    cursors = {li: 0 for li in range(len(LAYERS))}
+
     nb = ni = 0
-    for i, a in enumerate(boxes[:KEEP_BOXES]):
-        if i >= len(spots):
-            break
-        x, y, z = spots[i]
+    for i, a in enumerate(boxes):
+        li = box_layer(i)
+        spots = layer_spots[li]
+        ci = cursors[li]
+        if ci >= len(spots):
+            continue
+        x, y, z = spots[ci]
+        cursors[li] += 1
         if move_to(a, x, y, z + 5.0):
             nb += 1
-    for i, a in enumerate(items[:KEEP_ITEMS]):
-        idx = len(boxes[:KEEP_BOXES]) + i
-        if idx >= len(spots):
-            break
-        x, y, z = spots[idx]
+    for i, a in enumerate(items):
+        li = item_layer(i)
+        spots = layer_spots[li]
+        ci = cursors[li]
+        if ci >= len(spots):
+            continue
+        x, y, z = spots[ci]
+        cursors[li] += 1
         if move_to(a, x, y, z + 5.0):
             ni += 1
 
-    # 红光跟着箱子走：按索引配对，柱=箱心+2000，球=箱心+4050
+    # 红光跟箱子：Pole/Ball 编号 1~8 对应 C1~C8（按索引配对）
     for i, p in enumerate(poles):
-        if i >= len(boxes[:KEEP_BOXES]):
+        if i >= len(boxes):
             break
         l = boxes[i].get_actor_location()
         move_to(p, l.x, l.y, l.z + POLE_HEIGHT_CM / 2.0)
     for i, b in enumerate(balls):
-        if i >= len(boxes[:KEEP_BOXES]):
+        if i >= len(boxes):
             break
         l = boxes[i].get_actor_location()
         move_to(b, l.x, l.y, l.z + BALL_Z_OFFSET)
 
     log("relocated %d boxes + %d items + %d beacons" % (nb, ni, len(poles) + len(balls)))
 
-    # 建立 箱子↔光柱 映射，供监控回调做「开箱后灭灯」
+    # 箱子↔光柱 映射，供 watch 做开箱灭灯
     S["pairs"] = []
-    for i, box in enumerate(boxes[:KEEP_BOXES]):
+    for i, box in enumerate(boxes):
         pole = poles[i] if i < len(poles) else None
         ball = balls[i] if i < len(balls) else None
         S["pairs"].append((box, pole, ball))
-        # 诊断：打印箱子与光柱的实际坐标，确认柱底是否压在箱子上
         try:
             bl = box.get_actor_location()
             pl = pole.get_actor_location() if pole else None
-            log("pair %d box@(%.0f,%.0f,%.0f) pole@(%.0f,%.0f,%.0f)" %
-                (i + 1, bl.x, bl.y, bl.z,
+            log("pair %d [L%d] box@(%.0f,%.0f,%.0f) pole@(%.0f,%.0f,%.0f)" %
+                (i + 1, box_layer(i), bl.x, bl.y, bl.z,
                  pl.x if pl else -1, pl.y if pl else -1, pl.z if pl else -1))
         except Exception as e:
             warn("pair diag failed: %s" % e)
-    log("watch pairs: %d (beacon-off on bSearched)" % len(S["pairs"]))
-    log("=== PIE auto randomize v2.7 DONE ===")
+    log("watch pairs: %d" % len(S["pairs"]))
+    log("=== PIE auto randomize v3 DONE ===")
 
 
 # ===== 注册帧回调 =====
@@ -296,15 +318,14 @@ S = builtins._r9_pie_state
 S["in_pie"] = False
 S["wait"] = 0
 S["armed"] = True
-S["phase"] = "idle"       # idle -> arm -> watch
+S["phase"] = "idle"
 S["watch_acc"] = 0.0
-S["aligned"] = False      # watch 首帧对齐光柱用
-S["pairs"] = []           # [(box, pole, ball), ...]
-WATCH_INTERVAL = 0.4      # 监控节流：每 0.4s 才碰一次 UE API（非每帧，降低 teardown 风险）
+S["aligned"] = False
+S["pairs"] = []
+WATCH_INTERVAL = 0.4
 
 
 def disarm():
-    """摘掉钩子：全灭 / PIE 退出时调用，避免 teardown 期残留 tick"""
     S["armed"] = False
     S["phase"] = "idle"
     h = getattr(builtins, "_r9_pie_handle", None)
@@ -318,7 +339,6 @@ def disarm():
 
 
 def hide_beacon(pole, ball):
-    """隐藏一个箱子的光柱（柱+球），不销毁——避免 teardown 期 destroy actor"""
     for a in (pole, ball):
         if a is None:
             continue
@@ -342,13 +362,12 @@ def is_searched(box):
 
 
 def align_beacons(box, pole, ball):
-    """强制把柱/球拉到箱子正上方（下一帧执行，规避同帧位置读回延迟）"""
     try:
         bl = box.get_actor_location()
         for actor, dz in ((pole, POLE_HEIGHT_CM / 2.0), (ball, BALL_Z_OFFSET)):
             if actor is None:
                 continue
-            move_to(actor, bl.x, bl.y, bl.z + dz)  # 走 move_to：内部会设 Movable + teleport
+            move_to(actor, bl.x, bl.y, bl.z + dz)
         al = pole.get_actor_location() if pole else None
         log("align box@(%.0f,%.0f) pole@(%.0f,%.0f) dx=%.0f dy=%.0f" %
             (bl.x, bl.y, al.x if al else -1, al.y if al else -1,
@@ -358,11 +377,9 @@ def align_beacons(box, pole, ball):
 
 
 def watch_beacons():
-    """监控模式：首帧对齐光柱到箱子；已搜箱子的光柱隐藏；全灭后摘钩"""
     remaining = 0
     for i, (box, pole, ball) in enumerate(S["pairs"]):
         try:
-            # v2.4：进入 watch 的第一帧强制对齐（修正 v2.3 同帧读回旧位置导致的错位）
             if not S.get("aligned", False):
                 align_beacons(box, pole, ball)
             if is_searched(box):
@@ -379,7 +396,6 @@ def watch_beacons():
 
 
 def on_tick(dt):
-    # v2.3：全程 try 包裹 + 节流监控，任何异常都不外抛到 Slate tick
     try:
         if not S["armed"]:
             return
@@ -404,7 +420,6 @@ def on_tick(dt):
                     randomize(w)
                 except Exception as e:
                     warn("randomize error: %s" % e)
-                # 摆完转监控模式（不摘钩），靠 watch 阶段灭灯
                 S["phase"] = "watch"
                 S["watch_acc"] = 0.0
                 log("phase -> watch (bSearched beacon-off)")
@@ -428,6 +443,6 @@ def on_tick(dt):
 diag()
 try:
     builtins._r9_pie_handle = unreal.register_slate_post_tick_callback(on_tick)
-    log("REGISTERED OK v2.7 (watch mode, 8 boxes + 10 items) - press Play; beacons turn off after looting")
+    log("REGISTERED OK v3 (3 LAYERS, watch mode) - press Play; beacons turn off after looting")
 except Exception as e:
     warn("register callback failed: %s" % e)
