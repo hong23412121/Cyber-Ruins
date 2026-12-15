@@ -18,10 +18,10 @@ struct CYBERRUIN_API FStateTreePredatorRoamTaskInstanceData
 
 	/** 漫游环带内径/外径(cm)：绕出生点随机可达点 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float RoamInnerRadius = 600.f;
+	float RoamInnerRadius = 1200.f;
 
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float RoamOuterRadius = 1000.f;
+	float RoamOuterRadius = 2000.f;
 
 	/** 运行期：上次发 MoveTo 的时刻（坏点重选节流） */
 	UPROPERTY(Transient)
@@ -58,7 +58,7 @@ struct CYBERRUIN_API FStateTreePredatorFlankTaskInstanceData
 
 	/** 绕后距离(cm)，方案 §12.1 初值 450 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float FlankDistance = 450.f;
+	float FlankDistance = 2250.f;
 
 	/** 背后取样半角(度)：取样范围 = 正背后 ± 此值（中心向外优先，见 GetFlankPoint） */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
@@ -66,7 +66,7 @@ struct CYBERRUIN_API FStateTreePredatorFlankTaskInstanceData
 
 	/** 到点判定半径(cm) */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float AcceptanceRadius = 160.f;
+	float AcceptanceRadius = 800.f;
 
 	/** 重寻路间隔(秒)：目标移动时绕后点跟着刷新 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
@@ -78,6 +78,11 @@ struct CYBERRUIN_API FStateTreePredatorFlankTaskInstanceData
 
 	UPROPERTY(Transient)
 	float LastRepathTime = -1.f;
+
+	/** 运行期：FlankPoint 是否有效（取样失败=无效，Tick 按间隔重试；
+	 * 不再失败兜进背刺空冲——12-13 日志实锤：OnStateCompleted 不分成败，Failed 也进背刺） */
+	UPROPERTY(Transient)
+	bool bFlankPointValid = false;
 };
 
 /**
@@ -110,7 +115,7 @@ struct CYBERRUIN_API FStateTreePredatorBackstabTaskInstanceData
 
 	/** 背刺距离上限(cm)，方案 §11.3 初值 160 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float BackstabRange = 160.f;
+	float BackstabRange = 400.f;
 
 	/** 背刺伤害（对玩家）：玩家基准 100 血 + 100 盾——刺客大伤害 35/次（3 次破盾） */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
@@ -118,9 +123,9 @@ struct CYBERRUIN_API FStateTreePredatorBackstabTaskInstanceData
 };
 
 /**
- * 贴身背刺（方案 §11.3）：从绕后点（目标背后 450cm）直冲目标，贴到跟前后判背后 90° 扇形
- * → 命中 Succeeded（背刺大伤害由 Gameplay 层后续挂钩，测试期打日志）；未达条件 Failed（回绕后接近再绕）。
- * 被玩家察觉可被 IsSpotted 转换打断（贴近途中玩家扭头看见）。
+ * 贴身背刺（12-13 用户定稿重做：废弃"绕后取点→冲刺"刺客流程——识别到人直接追击，进圈即刺）：
+ * 进背刺圈（≤BackstabRange）出刺：目标背后 110° 扇形全额背刺，正面/侧面半伤普通刺。
+ * 出刺写 AIC->LastAttackTime（追击→背刺的 AttackReady 冷却条件读它）。
  */
 USTRUCT(Meta = (DisplayName = "贴身背刺 (Predator Backstab)", Category = "AI|Predator"))
 struct CYBERRUIN_API FStateTreePredatorBackstabTask : public FStateTreeAITaskBase
@@ -134,7 +139,6 @@ struct CYBERRUIN_API FStateTreePredatorBackstabTask : public FStateTreeAITaskBas
 	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
 
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
-	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
 };
 
 /** 被发现游走任务的实例数据 */
@@ -152,7 +156,7 @@ struct CYBERRUIN_API FStateTreePredatorSpottedTaskInstanceData
 
 	/** 撤离距离(cm)：沿"玩家→掠食者"方向退 WanderRadius~2×WanderRadius */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float WanderRadius = 400.f;
+	float WanderRadius = 800.f;
 
 	/** 运行期：已撤离时长与上次取点时刻 */
 	UPROPERTY(Transient)

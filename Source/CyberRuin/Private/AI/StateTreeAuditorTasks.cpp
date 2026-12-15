@@ -52,13 +52,21 @@ EStateTreeRunStatus FStateTreeAuditorAttackTask::EnterState(FStateTreeExecutionC
 
 		if (AuditorAIC->PlayAttackMontage(Candidate.Type))
 		{
+			// 12-13 修：出招先站定面向目标（站定施法才是 boss 站桩观感，与近战/开火任务一致）。
+			// 选型成功才停——门槛带内全类型未就绪时本任务 Failed 兜回追击，若先停再选，
+			// 门槛(900)带内每帧 StopMovement 会掐断追击移动 = 贴身途中反复急停
+			InstanceData.AIController->StopMovement();
+			InstanceData.AIController->SetFocus(Target);
 			UE_LOG(LogTemp, Display, TEXT("[审计官] %s 出招（类型 %d：0拳击 1反手 2AOE 3勾取臂，距离 %.0fcm）"),
 				*GetNameSafe(AuditorAIC->GetPawn()), static_cast<int32>(Candidate.Type), Dist);
 			return EStateTreeRunStatus::Running;
 		}
 	}
 
-	// 全类型未就绪：Failed 兜回追击（贴身等下一拍）
+	// 全类型未就绪：Failed 兜回追击（贴身等下一拍）。
+	// 12-13 修：失败也写通用冷却锚点——否则 AttackReady 恒就绪，追击↔攻击每帧乒乓
+	//（日志实锤：连续 40 帧每帧一条"进入追杀"），每帧重发寻路还会把 AntiStuck 喂成假卡死 → 解卡自循环脑死亡
+	AuditorAIC->LastAttackTime = Now;
 	return EStateTreeRunStatus::Failed;
 }
 
