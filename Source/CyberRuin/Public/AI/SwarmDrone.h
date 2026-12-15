@@ -27,6 +27,9 @@ public:
 	/** 翻越记忆：正在翻的低障碍"安全改平高度"（箱顶+ClimbClearance）；没爬到此高度前 Hive 持续给升力，防止水平射线脱靶后机身在顶棱高度俯冲撞回箱面。<=0 = 未在翻越 */
 	float ClimbFloorZ = -1.f;
 
+	/** 上次撞击玩家的时间戳（Hive 撞击伤害冷却用）；<0 = 从未撞击 */
+	float LastHitTime = -1.f;
+
 	UPROPERTY(VisibleAnywhere, Category = "蜂群")
 	TObjectPtr<USphereComponent> Sphere;
 

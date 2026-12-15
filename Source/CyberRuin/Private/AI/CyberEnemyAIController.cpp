@@ -34,8 +34,8 @@ ACyberEnemyAIController::ACyberEnemyAIController()
 	PerceptionComponent = CreateDefaultSubobject<UAIPerceptionComponent>(TEXT("PerceptionComponent"));
 	UAISenseConfig_Sight* Sight = CreateDefaultSubobject<UAISenseConfig_Sight>(TEXT("SightConfig"));
 	//以下为配置
-	Sight->SightRadius = 2000.f;                    // 近于20m标位看到
-	Sight->LoseSightRadius = 2500.f;                // 远于25m丢失
+	Sight->SightRadius = 4000.f;                    // 近于40m标位看到（12-12 地图×2后感知等比×2）
+	Sight->LoseSightRadius = 5000.f;                // 远于50m丢失
 	Sight->PeripheralVisionAngleDegrees = 70.f;    // 半角 70°（正面 140° 锥）
 	Sight->DetectionByAffiliation.bDetectEnemies = true;  //是否报告敌人呢/中立/友方阵营。由于现在没有分阵营，所以全部报告
 	Sight->DetectionByAffiliation.bDetectNeutrals = true;
@@ -136,8 +136,10 @@ void ACyberEnemyAIController::HandleTargetPerceptionUpdated(AActor* Actor, FAISt
 		}
 	}
 
-	CurrentTarget = Actor;
 	bCanSeeTarget = Stimulus.WasSuccessfullySensed();
+	// 丢失时必须清空 CurrentTarget（12-13 日志实锤：不清空则漫游态"有目标就再绕后"门槛永真，
+	// 掠食者对看不见也够不着的目标无限循环绕后/空冲，永不真正脱战）
+	CurrentTarget = bCanSeeTarget ? Actor : nullptr;
 
 	UE_LOG(LogTemp, Display, TEXT("[Perception] %s %s %s（距离 %.0fcm）"),
 		*GetNameSafe(GetPawn()),
@@ -266,6 +268,23 @@ void ACyberEnemyAIController::Tick(float DeltaSeconds)
 	UAnimSingleNodeInstance* SingleNode = GetSingleNodeAnim();
 	if (!SingleNode)
 	{
+		// ABP 模式（审计官）：无 idle 资产，纯静止（不在攻击/受击动作中）时冻帧代替走秀待机；
+		// 攻击/受击期间速度也为 0，必须靠 ActionRemaining 区分，否则会冻坏蒙太奇
+		if (APawn* ABPPawn = GetPawn())
+		{
+			if (USkeletalMeshComponent* ABPMesh = ABPPawn->FindComponentByClass<USkeletalMeshComponent>())
+			{
+				const float ABPSpeed = ABPPawn->GetVelocity().Size2D();
+				ABPMesh->bPauseAnims = !(ActionRemaining > 0.f || ABPSpeed > 30.f);
+			}
+		}
+		// 12-13 修：ABP 模式也必须倒计时一次性动作——原在此直接 return，ActionRemaining 永不归零，
+		// IsActionPlaying() 永真 → 审计官攻击任务永不收招，ST 卡死在攻击态
+		//（出招一次后站桩：跑开不追、靠近不打——12-13 三轮 PIE 日志实锤：出招后 13s 零状态日志）
+		if (ActionRemaining > 0.f)
+		{
+			ActionRemaining = FMath::Max(0.f, ActionRemaining - DeltaSeconds);
+		}
 		return;
 	}
 
@@ -292,8 +311,12 @@ void ACyberEnemyAIController::Tick(float DeltaSeconds)
 	if (LocomotionBlendSpace)
 	{
 		const APawn* MyPawn = GetPawn();
-		SingleNode->SetBlendSpacePosition(FVector(MyPawn ? MyPawn->GetVelocity().Size2D() : 0.f, 0.f, 0.f));
+		const float Speed2D = MyPawn ? MyPawn->GetVelocity().Size2D() : 0.f;
+		SingleNode->SetBlendSpacePosition(FVector(Speed2D, 0.f, 0.f));
 		SingleNode->SetPlayRate(LocomotionPlayRate);
+		// 单动画混合空间没有 idle 资产（Chen 只提供 move/attack/death）：静止时冻帧，
+		// 避免速度归零后播行走动画开头（原地踏步观感）
+		SingleNode->SetPlaying(Speed2D > 30.f);
 	}
 }
 
@@ -319,7 +342,7 @@ UAnimSingleNodeInstance* ACyberEnemyAIController::GetSingleNodeAnim() const
 	return EnemyMesh ? Cast<UAnimSingleNodeInstance>(EnemyMesh->GetAnimInstance()) : nullptr;
 }
 
-void ACyberEnemyAIController::PlayOneShot(UAnimationAsset* Anim)
+void ACyberEnemyAIController::PlayOneShot(UAnimationAsset* Anim, float PlayRate)
 {
 	if (!Anim || ActionRemaining > 0.f)
 	{
@@ -333,9 +356,9 @@ void ACyberEnemyAIController::PlayOneShot(UAnimationAsset* Anim)
 		{
 			return;
 		}
-		SingleNode->SetAnimationAsset(Anim, false, 1.f);
+		SingleNode->SetAnimationAsset(Anim, false, PlayRate);
 		SingleNode->SetPlaying(true);
-		ActionRemaining = Anim->GetPlayLength() + 0.05f;
+		ActionRemaining = Anim->GetPlayLength() / FMath::Max(PlayRate, 0.01f) + 0.05f;
 		return;
 	}
 
@@ -344,9 +367,9 @@ void ACyberEnemyAIController::PlayOneShot(UAnimationAsset* Anim)
 	{
 		USkeletalMeshComponent* EnemyMesh = GetEnemyMesh();
 		UAnimInstance* AnimInst = EnemyMesh ? EnemyMesh->GetAnimInstance() : nullptr;
-		if (AnimInst && AnimInst->Montage_Play(Montage, 1.f) > 0.f)
+		if (AnimInst && AnimInst->Montage_Play(Montage, FMath::Max(PlayRate, 0.01f)) > 0.f)
 		{
-			ActionRemaining = Montage->GetPlayLength() + 0.05f;
+			ActionRemaining = Montage->GetPlayLength() / FMath::Max(PlayRate, 0.01f) + 0.05f;
 		}
 	}
 }

@@ -3,11 +3,15 @@
 #include "AI/CyberAIFunctionLibrary.h"
 #include "AIController.h"
 #include "Animation/AnimMontage.h"
+#include "Components/CapsuleComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/EngineTypes.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Pawn.h"
+#include "Materials/MaterialInterface.h"
 #include "TimerManager.h"
 
 ACyberAuditorAIController::ACyberAuditorAIController() = default;
@@ -89,7 +93,12 @@ void ACyberAuditorAIController::HandleAttackHit(float HitRange, int32 Damage, bo
 		return;
 	}
 
+	// AOE 生效帧结算完毕 → 红圈熄灭（圈只在前摇期间示警）
 	Super::HandleAttackHit(HitRange, Damage, bIsAOE, AoeRadius, bIsGrab);
+	if (bIsAOE)
+	{
+		HideAoeTelegraph();
+	}
 }
 
 void ACyberAuditorAIController::HandlePawnDamaged(AActor* DamagedActor, float Damage, const UDamageType* DamageType, AController* InstigatedBy, AActor* DamageCauser)
@@ -203,10 +212,17 @@ bool ACyberAuditorAIController::PlayAttackMontage(EAuditorAttackType Type)
 	}
 
 	// 单节点蒙太奇通路：SetAnimationAsset 对蒙太奇走引擎原生 Montage_Play 分支
-	PlayOneShot(Montage);
+	// 12-13 用户定稿：审计官四招统一 1.4x——压前摇（AOE 蓄力/反手起手观感过长）
+	PlayOneShot(Montage, 1.4f);
 	if (!IsActionPlaying())
 	{
 		return false; // 上一发没播完（受击表现占着一次性动作槽）
+	}
+
+	// AOE 红圈预警：出招亮圈（生效帧 HandleAttackHit 熄灭）——参考光遇冥龙的落点提示
+	if (Type == EAuditorAttackType::AOE)
+	{
+		ShowAoeTelegraph();
 	}
 
 	UWorld* World = GetWorld();
@@ -233,6 +249,7 @@ void ACyberAuditorAIController::EnterPodReturn(bool bByBribery)
 	KnockbackAccum = 0.f;
 	ClearFocus(EAIFocusPriority::Gameplay);
 	StopMovement();
+	HideAoeTelegraph(); // 出招途中被满值击退/贿赂打断：圈立即熄灭
 
 	// 回舱 = 相位瞬移回出生点（设定"无距离感"），行为暂停 PodReturnSeconds 秒
 	if (APawn* MyPawn = GetPawn())
@@ -259,6 +276,7 @@ void ACyberAuditorAIController::ExitPodReturn()
 void ACyberAuditorAIController::Die()
 {
 	Super::Die();
+	HideAoeTelegraph(); // 死亡瞬间圈熄灭（组件随 Pawn 销毁，这里只管可见性）
 
 	// 掉落与撤离钩子：T4 审计核心 + 追缴的暂存遗物；撤离系统绑定 OnAuditorKilled 开 E8 清算之门
 	UE_LOG(LogTemp, Warning, TEXT("[审计官] %s 死亡：掉落 T4 审计核心 + 追缴遗物 ×%d，通知撤离系统开启 E8 清算之门"),
@@ -268,4 +286,48 @@ void ACyberAuditorAIController::Die()
 		UE_LOG(LogTemp, Warning, TEXT("[审计官] 追缴掉落：%s"), *RelicId.ToString());
 	}
 	OnAuditorKilled.Broadcast(this);
+}
+
+void ACyberAuditorAIController::ShowAoeTelegraph()
+{
+	APawn* MyPawn = GetPawn();
+	if (!MyPawn || !AoeTelegraphMesh)
+	{
+		return;
+	}
+
+	// 懒建圆盘：压扁圆柱当地垫，无碰撞不投影，世界对齐（不随怪转向/缩放）
+	if (!AoeTelegraphComp)
+	{
+		AoeTelegraphComp = NewObject<UStaticMeshComponent>(MyPawn, TEXT("AoeTelegraphDisc"));
+		AoeTelegraphComp->SetStaticMesh(AoeTelegraphMesh);
+		AoeTelegraphComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		AoeTelegraphComp->SetCastShadow(false);
+		AoeTelegraphComp->SetAbsolute(true, true, true);
+		if (AoeTelegraphMaterial)
+		{
+			AoeTelegraphComp->SetMaterial(0, AoeTelegraphMaterial);
+		}
+		AoeTelegraphComp->RegisterComponent();
+	}
+
+	// 贴地：脚底 +3cm 防 z-fighting；引擎圆柱基准半径 50cm → XY 缩放 = 半径/50，Z 压到 4cm
+	float CapsuleHalf = 200.f;
+	if (const UCapsuleComponent* Capsule = MyPawn->FindComponentByClass<UCapsuleComponent>())
+	{
+		CapsuleHalf = Capsule->GetScaledCapsuleHalfHeight();
+	}
+	const FVector PawnLoc = MyPawn->GetActorLocation();
+	AoeTelegraphComp->SetWorldLocation(FVector(PawnLoc.X, PawnLoc.Y, PawnLoc.Z - CapsuleHalf + 3.f));
+	const float DiscScale = FMath::Max(AoeTelegraphRadius, 50.f) / 50.f;
+	AoeTelegraphComp->SetWorldScale3D(FVector(DiscScale, DiscScale, 0.04f));
+	AoeTelegraphComp->SetVisibility(true);
+}
+
+void ACyberAuditorAIController::HideAoeTelegraph()
+{
+	if (AoeTelegraphComp)
+	{
+		AoeTelegraphComp->SetVisibility(false);
+	}
 }

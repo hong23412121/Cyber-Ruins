@@ -41,9 +41,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "巡逻")
 	bool bAutoCollectNearbyPoints = true;
 
-	/** 自动抓取半径(cm) */
+	/** 自动抓取半径(cm)：12-13 2500→10000——用户摆点常超 25m 没进路线（"路线共 1 点"），
+	 * 放大到覆盖整个测试场地，摆进关卡即生效 */
 	UPROPERTY(EditAnywhere, Category = "巡逻", Meta = (ClampMin = "100"))
-	float AutoCollectRadius = 2500.f;
+	float AutoCollectRadius = 10000.f;
 
 private:
 	/** 空路线时自动抓点（只试一次，防空世界反复迭代全图 TargetPoint） */
