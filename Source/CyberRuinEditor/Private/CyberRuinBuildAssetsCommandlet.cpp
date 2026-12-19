@@ -30,6 +30,7 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -39,8 +40,11 @@
 #include "StateTreeCompiler.h"
 #include "StateTreeCompilerLog.h"
 #include "StateTreeEditorData.h"
+#include "StateTreeEditorNode.h"
+#include "StateTreeReference.h"
 #include "StateTreeState.h"
 #include "UObject/Package.h"
+#include "UObject/UnrealType.h"
 #include "UObject/SavePackage.h"
 
 namespace
@@ -178,6 +182,9 @@ namespace
 		return StateTree;
 	}
 
+	/** 审计官 AOE 判定半径(cm)：蒙太奇生效帧通知与红圈预警 CDO 属性同源（12-13 用户定稿 700→900→1000→1500） */
+	static constexpr float GAuditorAoeRadiusCm = 1500.f;
+
 	/** 卡死 → 解卡：各树共用的最高优先解卡转换（Unstick 状态自身也带，挪窝失败原地重试） */
 	void AddStuckTransitions(UStateTreeState& State, UStateTreeState& Unstick)
 	{
@@ -202,20 +209,28 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildSentinelStateTree()
 	UStateTreeState& Root = EditorData->AddRootState();
 
 	// 状态 1：巡逻（任务内自循环：到达/走不通自动取下一点，永不主动完成）
+	// 12-13 用户定稿：巡逻慢速 400（像漫无目的），追击保持 1200
 	UStateTreeState& Patrol = Root.AddChildState(TEXT("巡逻"));
-	Patrol.AddTask<FStateTreePatrolMoveTask>();  // AcceptanceRadius 默认 60
+	auto& PatrolNode = Patrol.AddTask<FStateTreePatrolMoveTask>();
+	PatrolNode.GetInstanceData().PatrolSpeed = 400.f;
 
 	// 状态 2：追击（直接读 AIC 的 CurrentTarget，目标变化自动重新寻路）
+	// 停止半径 1000→2000：12-12 哨兵激光远程化，停在射程内开火（近战贴脸逻辑废弃）
 	UStateTreeState& Chase = Root.AddChildState(TEXT("追击"));
-	Chase.AddTask<FStateTreeChaseTargetTask>();  // AcceptanceRadius 默认 120
+	Chase.AddTask<FStateTreeChaseTargetTask>().GetInstanceData().AcceptanceRadius = 2000.f;
 
 	// 状态 3：解卡（挪窝）
 	UStateTreeState& Unstick = Root.AddChildState(TEXT("解卡"));
 	Unstick.AddTask<FStateTreeWarpUnstuckTask>().GetInstanceData().SearchRadius = 200.f;
 
 	// 状态 4：近战挥击（贴身出招：距离命中判定 + 攻击动画，播完回追击；冷却内不进）
+	// 12-12 哨兵激光远程化：RangedAttack 动画 + 红色激光线
+	// 12-13 命中 2000→2400：必须 ≥ 触发(2200)，否则停在触发边上出招也判不中 = 白挥
 	UStateTreeState& Attack = Root.AddChildState(TEXT("攻击"));
-	Attack.AddTask<FStateTreeMeleeAttackTask>().GetInstanceData().Damage = 12;  // 哨兵 12/刀（玩家百血百盾基准）
+	auto& AttackNode = Attack.AddTask<FStateTreeMeleeAttackTask>();
+	AttackNode.GetInstanceData().Damage = 12;  // 哨兵 12/刀（玩家百血百盾基准）
+	AttackNode.GetInstanceData().HitRange = 2400.f;
+	AttackNode.GetInstanceData().bShowTracer = true;
 
 	// ---------- 转换（卡死最高优先，每状态一条） ----------
 	AddStuckTransitions(Patrol, Unstick);
@@ -231,9 +246,10 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildSentinelStateTree()
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Patrol);
 
 	// 追击 → 攻击：目标进攻击距离且冷却就绪（双条件，中优先——冷却内留在追击绕位走）
+	// 12-13 触发 1800→2200：必须 ≥ 追停(2000)，否则停在 2000 外够不着触发 = "停下不打要玩家送脸"
 	FStateTreeTransition& Strike = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Attack);
 	Strike.Priority = EStateTreeTransitionPriority::Medium;
-	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 200.f;
+	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 2200.f;
 	Strike.AddConditionWithOuter<FStateTreeAttackReadyCondition>(&Chase).GetInstanceData().Cooldown = 1.8f;
 
 	// 攻击 → 追击：收招（动作播完/出招失败兜底）继续追
@@ -252,63 +268,83 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildPredatorStateTree()
 	UStateTree* StateTree = CreateStateTree(TEXT("/Game/XuTang/ST_Predator"), TEXT("ST_Predator"));
 	UStateTreeEditorData* EditorData = Cast<UStateTreeEditorData>(StateTree->EditorData.Get());
 
-	// ---------- 状态机结构（方案 §11.3 掠食者表） ----------
+	// ---------- 状态机结构（12-13 用户定稿重做：废弃 §11.3 绕后刺客流程） ----------
 	UStateTreeState& Root = EditorData->AddRootState();
 
 	// 状态 1：索敌漫游（绕出生点环带永续游走，等感知看见玩家）
 	UStateTreeState& Roam = Root.AddChildState(TEXT("索敌漫游"));
 	Roam.AddTask<FStateTreePredatorRoamTask>();
 
-	// 状态 2：绕后接近（GetFlankPoint 取目标背后点 → 跟随刷新，到点转背刺）
-	UStateTreeState& Flank = Root.AddChildState(TEXT("绕后接近"));
-	Flank.AddTask<FStateTreePredatorFlankTask>();
+	// 状态 2：追击（12-13 用户定稿：识别到人直接追，不再绕后取点+冲刺）。
+	// 停止半径 300 < 背刺触发 400（追停 ≤ 触发 不变式）：追进触发圈内必出刺。
+	// 追击期冲刺提速 3000（12-13 用户定稿：基础 840 追不上玩家 2400，纯走"好呆"）
+	UStateTreeState& Chase = Root.AddChildState(TEXT("追击"));
+	auto& ChaseNode = Chase.AddTask<FStateTreeChaseTargetTask>();
+	ChaseNode.GetInstanceData().AcceptanceRadius = 300.f;
+	ChaseNode.GetInstanceData().ChaseSpeed = 3000.f;
 
-	// 状态 3：贴身背刺（从绕后点直冲目标，贴近后判背后 90° 扇形）
+	// 状态 3：贴身背刺（进圈即刺：背后 110° 扇形全额 35，正面/侧面半伤 17——保留刺客味，去掉绕圈耗时）
 	UStateTreeState& Backstab = Root.AddChildState(TEXT("贴身背刺"));
 	Backstab.AddTask<FStateTreePredatorBackstabTask>().GetInstanceData().Damage = 35;  // 刺客大伤害，3 次破盾（玩家百血百盾基准）
 
-	// 状态 4：被发现游走（环玩家游走 3 秒后撤离）
-	UStateTreeState& Spotted = Root.AddChildState(TEXT("被发现游走"));
+	// 状态 4：被发现撤离（12-13 用户要求加回：面朝它就掉头跑，刺客只在你不看时动手；
+	// 12-13 实测修订：锁定圈已移除——0~1200cm 全距离面朝即撤）
+	UStateTreeState& Spotted = Root.AddChildState(TEXT("被发现撤离"));
 	Spotted.AddTask<FStateTreePredatorSpottedTask>();
 
 	// 状态 5：解卡（挪窝，小半径防大位移穿帮）
 	UStateTreeState& Unstick = Root.AddChildState(TEXT("解卡"));
 	Unstick.AddTask<FStateTreeWarpUnstuckTask>().GetInstanceData().SearchRadius = 100.f;
 
+	// 状态 6：原地待机（12-12 用户定稿：丢失目标后原地扫描，不再绕出生点漫游"回原点"）
+	UStateTreeState& Idle = Root.AddChildState(TEXT("原地待机"));
+	Idle.AddTask<FStateTreeIdleTask>();
+
 	// ---------- 转换 ----------
 	AddStuckTransitions(Roam, Unstick);
-	AddStuckTransitions(Flank, Unstick);
+	AddStuckTransitions(Chase, Unstick);
 	AddStuckTransitions(Backstab, Unstick);
 	AddStuckTransitions(Spotted, Unstick);
 	AddStuckTransitions(Unstick, Unstick);
+	AddStuckTransitions(Idle, Unstick);
 
-	// 索敌漫游 → 绕后接近：看见敌人事件；或目标仍在视野（背刺/游走结束后延迟 1.5s 再绕，
-	// 给"再绕一圈"留出走位节奏，防 0.6s 一轮的高频贴脸循环）
-	Roam.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Flank);
-	FStateTreeTransition& Reacquire = Roam.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Flank);
+	// 丢失目标 → 原地待机（各战斗状态显式 EnemyLost，不再兜回出生点漫游）
+	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
+	Backstab.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
+	Spotted.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
+
+	// 原地待机 → 追击：再看见目标
+	Idle.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
+
+	// 索敌漫游 → 追击：看见敌人事件；或目标仍在视野（延迟 1.5s 再追，留走位节奏防高频贴脸循环）
+	Roam.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
+	FStateTreeTransition& Reacquire = Roam.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Chase);
 	Reacquire.AddConditionWithOuter<FStateTreeHasTargetCondition>(&Roam);
 	Reacquire.bDelayTransition = true;
 	Reacquire.DelayDuration = 1.5f;
 
-	// 绕后接近 → 被发现撤离：玩家视线锥内看见掠食者（中优先，先于到点判定）
-	FStateTreeTransition& SpottedFromFlank = Flank.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Spotted);
-	SpottedFromFlank.Priority = EStateTreeTransitionPriority::Medium;
-	SpottedFromFlank.AddConditionWithOuter<FStateTreeIsSpottedCondition>(&Flank);
+	// 追击 → 被发现撤离（12-13 加回）：玩家面朝掠食者（视线锥内）→ 掉头跑 3s 再找时机。
+	// 12-13 用户实测定稿：MinDistance 800→0——原"贴身锁定圈"导致第一刺命中后玩家回头
+	// 仍连吃第二刺（锁定圈内不判察觉，与"盯着它=安全"矛盾）；现在 0~1200 全距离面朝即撤，
+	// 只有玩家不看它的瞬间才能被刺到
+	FStateTreeTransition& SpottedFromChase = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Spotted);
+	SpottedFromChase.Priority = EStateTreeTransitionPriority::Medium;
+	SpottedFromChase.AddConditionWithOuter<FStateTreeIsSpottedCondition>(&Chase).GetInstanceData().MinDistance = 0.f;
 
-	// 贴身背刺 → 被发现撤离：贴近途中被玩家转身面对（角色视线锥）同样打断；但已进 300cm = 扑击发动锁定，
-	// 转身也拦不住（只有走位能躲）——否则玩家最后一刻转身永远取消背刺，观感就是"不来偷背"
-	FStateTreeTransition& SpottedFromBackstab = Backstab.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Spotted);
-	SpottedFromBackstab.Priority = EStateTreeTransitionPriority::Medium;
-	SpottedFromBackstab.AddConditionWithOuter<FStateTreeIsSpottedCondition>(&Backstab).GetInstanceData().MinDistance = 300.f;
+	// 追击 → 贴身背刺：进 400 圈且冷却就绪（1.5s = 出刺节拍，冷却内在追击态绕位走）
+	FStateTreeTransition& Strike = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Backstab);
+	Strike.Priority = EStateTreeTransitionPriority::Medium;
+	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 400.f;
+	Strike.AddConditionWithOuter<FStateTreeAttackReadyCondition>(&Chase).GetInstanceData().Cooldown = 1.5f;
 
-	// 绕后接近 → 贴身背刺：到点完成（目标丢失时任务 Failed 也会走这条，背刺无目标即 Failed 兜回漫游）
-	Flank.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Backstab);
+	// 贴身背刺 → 追击：刺完继续追（冷却由 AttackReady 1.5s 把关）
+	Backstab.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Chase);
 
-	// 贴身背刺 → 索敌漫游：命中/未中都回漫游（命中日志由任务打，大伤害后续由 Gameplay 挂钩）
-	Backstab.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
-
-	// 被发现游走 → 索敌漫游：游走完毕 / 目标丢失
+	// 被发现撤离 → 索敌漫游：撤离完毕再找时机
 	Spotted.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
+
+	// 追击 → 原地待机：任务失败兜底（目标空/持续寻路失败放弃）
+	Chase.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Idle);
 
 	// 解卡 → 回索敌漫游
 	Unstick.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
@@ -329,16 +365,25 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildArbiterStateTree()
 	Guard.AddTask<FStateTreeArbiterGuardTask>().GetInstanceData().FireDamage = 10;  // 小BOSS远程压制 10/发 @1s（玩家百血百盾基准）
 
 	// 状态 2：追杀（破盾后才进得来，复用哨兵追击任务）
+	// 停止半径 300→800：远程怪保持 8m 距离追击不贴脸（用户 12-12 定稿：600 还是"动不动就停"）
 	UStateTreeState& Chase = Root.AddChildState(TEXT("追杀"));
-	Chase.AddTask<FStateTreeChaseTargetTask>();  // AcceptanceRadius 默认 120
+	Chase.AddTask<FStateTreeChaseTargetTask>().GetInstanceData().AcceptanceRadius = 2000.f;
 
 	// 状态 3：解卡（挪窝，小半径防穿帮）
 	UStateTreeState& Unstick = Root.AddChildState(TEXT("解卡"));
 	Unstick.AddTask<FStateTreeWarpUnstuckTask>().GetInstanceData().SearchRadius = 100.f;
 
+	// 状态 4：追杀开火（12-13 补：破盾追击期同款远程压制——原追杀态无攻击转换，"只追不打"用户实锤）
+	UStateTreeState& Attack = Root.AddChildState(TEXT("追杀开火"));
+	auto& FireNode = Attack.AddTask<FStateTreeArbiterFireTask>();
+	FireNode.GetInstanceData().FireDamage = 10;  // 与守盾同款：远程压制 10/发 @1s（玩家百血百盾基准）
+	FireNode.GetInstanceData().FireRange = 2400.f;
+	FireNode.GetInstanceData().FireHitRange = 2000.f;
+
 	// ---------- 转换 ----------
 	AddStuckTransitions(Guard, Unstick);
 	AddStuckTransitions(Chase, Unstick);
+	AddStuckTransitions(Attack, Unstick);
 	AddStuckTransitions(Unstick, Unstick);
 
 	// 守盾警戒 → 追杀：盾破事件门槛（IsShieldBroken 读 AIC bShieldBroken，Gameplay 破盾时写入）
@@ -352,6 +397,16 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildArbiterStateTree()
 	LeashTrans.Priority = EStateTreeTransitionPriority::Medium;
 	LeashTrans.AddConditionWithOuter<FStateTreeIsFarFromHomeCondition>(&Chase).GetInstanceData().MaxDistance = 3000.f;
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Guard);
+
+	// 追杀 → 开火：目标进开火射程且冷却就绪（1s = 守盾同款节拍；2400 ≥ 追停 2000，停下即火）
+	FStateTreeTransition& Strike = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Attack);
+	Strike.Priority = EStateTreeTransitionPriority::Medium;
+	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 2400.f;
+	Strike.AddConditionWithOuter<FStateTreeAttackReadyCondition>(&Chase).GetInstanceData().Cooldown = 1.f;
+
+	// 开火 → 追杀：收招继续追；目标丢失回守盾警戒（与追杀同款语义）
+	Attack.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Chase);
+	Attack.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Guard);
 
 	// 解卡 → 回守盾警戒
 	Unstick.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Guard);
@@ -368,12 +423,22 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildAuditorStateTree()
 	UStateTreeState& Root = EditorData->AddRootState();
 
 	// 状态 1：索敌待机（原地站着，看见玩家就走）
+	// 12-13 用户定稿：待机改左右张望（站岗式），不再 360° 雷达空转（大 boss 空转观感诡异）。
+	// 摆幅 ±120°：+140° 感知锥 = 360° 全覆盖——±90° 会在正后方留 40° 盲区（用户实测"从背后靠近它看不见"）
 	UStateTreeState& Idle = Root.AddChildState(TEXT("索敌待机"));
-	Idle.AddTask<FStateTreeIdleTask>();
+	auto& AuditorIdleNode = Idle.AddTask<FStateTreeIdleTask>();
+	AuditorIdleNode.GetInstanceData().bOscillateScan = true;
+	AuditorIdleNode.GetInstanceData().OscillateSweepDegrees = 120.f;
 
 	// 状态 2：追击（复用哨兵追击任务，贴到玩家跟前）
+	// 停止半径 1000→400→300：12-13 修正——追停必须 < 攻击门槛(640)；400 已进最小选型(拳击 440)内，
+	// 四招全在射程按距离+冷却轮出（原 1000 停在外围任何招都够不着 = "完全不打人"）
+	// 12-13 用户定稿 400→300：实停 = 参数+余量(~30-50)，400 实停 ~450 反而够不着拳击(440)——
+	// 站桩玩家 + AOE 冷却中 = 追到了也不打；300 实停 ~350，拳击必够得着，站桩必挨连续拳击
 	UStateTreeState& Chase = Root.AddChildState(TEXT("追击"));
-	Chase.AddTask<FStateTreeChaseTargetTask>();
+	auto& AuditorChaseNode = Chase.AddTask<FStateTreeChaseTargetTask>();
+	AuditorChaseNode.GetInstanceData().AcceptanceRadius = 300.f;
+	AuditorChaseNode.GetInstanceData().bFaceTargetWhileStanding = true;
 
 	// 状态 3：解卡（挪窝）
 	UStateTreeState& Unstick = Root.AddChildState(TEXT("解卡"));
@@ -391,15 +456,24 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildAuditorStateTree()
 	// 索敌待机 → 追击：看见敌人
 	Idle.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
 
+	// 索敌待机 → 追击（自愈兜底，12-13 修）：目标仍在视野记忆（CurrentTarget 非空）即回追。
+	// 原来只认 EnemySeen 事件——刺激不过期事件永不重发，任何路径掉进待机都永久脑死亡
+	//（"站着发呆"两次事故共同根：追击↔攻击乒乓喂出假卡死 → 解卡 → 待机回不去）。
+	// 事件转换保留在前（同目标同去向，追击任务读 AIC.CurrentTarget 不读载荷），本条只做兜底
+	FStateTreeTransition& Rediscover = Idle.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Chase);
+	Rediscover.Priority = EStateTreeTransitionPriority::Low;
+	Rediscover.AddConditionWithOuter<FStateTreeHasTargetCondition>(&Idle);
+
 	// 追击 → 索敌待机：目标丢失 / 兜底
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Idle);
 
-	// 追击 → 攻击：目标进攻击距离（AOE 最远 320）且通用冷却就绪（1.8s = 拳击节拍；
-	// 选型冷却在任务内按类型判，全类型未就绪任务 Failed 兜回追击）
+	// 追击 → 攻击：目标进攻击门槛且通用冷却就绪（1.8s = 拳击节拍）
+	// 12-13 门槛 320→640→900：必须 = 最大选型(AOE 900)且 ≥ 追停(300)——900 压中距离风筝带（>900 才真安全）
+	// （选型冷却在任务内按类型判，全类型未就绪任务 Failed 兜回追击）
 	FStateTreeTransition& Strike = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Attack);
 	Strike.Priority = EStateTreeTransitionPriority::Medium;
-	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 320.f;
+	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 900.f;
 	Strike.AddConditionWithOuter<FStateTreeAttackReadyCondition>(&Chase).GetInstanceData().Cooldown = 1.8f;
 
 	// 攻击 → 追击：收招继续追；目标丢失回索敌待机
@@ -425,8 +499,9 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildGlitchStateTree()
 	Roam.AddTask<FStateTreeGlitchRoamTask>();
 
 	// 状态 2：追击（复用哨兵追击任务——读 AIC CurrentTarget，玩家/其他活怪都可能是目标）
+	// 停止半径 500→400：12-13 修正——追停必须 < 攻击触发(450)；等值 450 是刀尖平衡（停在阈值边上判不过）
 	UStateTreeState& Chase = Root.AddChildState(TEXT("追击"));
-	Chase.AddTask<FStateTreeChaseTargetTask>();
+	Chase.AddTask<FStateTreeChaseTargetTask>().GetInstanceData().AcceptanceRadius = 400.f;
 
 	// 状态 3：乱拳（敌我不分伤害：目标是怪 → TryReceiveHit 真实结算；目标是玩家 → 打日志待 Gameplay 层）
 	UStateTreeState& Melee = Root.AddChildState(TEXT("乱拳"));
@@ -436,32 +511,42 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildGlitchStateTree()
 	UStateTreeState& Unstick = Root.AddChildState(TEXT("解卡"));
 	Unstick.AddTask<FStateTreeWarpUnstuckTask>().GetInstanceData().SearchRadius = 150.f;
 
+	// 状态 5：原地待机（12-12 用户定稿：丢失目标后原地扫描，不再随机漫游"回原点"）
+	UStateTreeState& Idle = Root.AddChildState(TEXT("原地待机"));
+	Idle.AddTask<FStateTreeIdleTask>();
+
 	// ---------- 转换 ----------
 	AddStuckTransitions(Roam, Unstick);
 	AddStuckTransitions(Chase, Unstick);
 	AddStuckTransitions(Melee, Unstick);
 	AddStuckTransitions(Unstick, Unstick);
+	AddStuckTransitions(Idle, Unstick);
 
-	// 随机漫游 → 追击：看见目标事件 + 随机放行（35% 概率瞥一眼不理会——"行为更随机"的核心开关）
+	// 随机漫游 → 追击：看见目标事件 + 随机放行（15% 概率瞥一眼不理会——"行为更随机"；
+	// 12-12 用户反馈"见到我就跑"：65% 放行撞上 35% 太频繁，调 85%）
 	FStateTreeTransition& Engage = Roam.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
-	Engage.AddConditionWithOuter<FStateTreeRandomChanceCondition>(&Roam).GetInstanceData().Chance = 0.65f;
+	Engage.AddConditionWithOuter<FStateTreeRandomChanceCondition>(&Roam).GetInstanceData().Chance = 0.85f;
 
-	// 追击 → 随机漫游：目标丢失（含"目标已死"主动清理发的 EnemyLost）/ 兜底 / 离家过远（最深处守区 leash 20m）
-	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Roam);
+	// 追击 → 原地待机：目标丢失（含"目标已死"主动清理发的 EnemyLost）——12-12 用户定稿：丢失后原地不再漫游
+	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
 	FStateTreeTransition& LeashTrans = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Roam);
 	LeashTrans.Priority = EStateTreeTransitionPriority::Medium;
-	LeashTrans.AddConditionWithOuter<FStateTreeIsFarFromHomeCondition>(&Chase).GetInstanceData().MaxDistance = 2000.f;
+	LeashTrans.AddConditionWithOuter<FStateTreeIsFarFromHomeCondition>(&Chase).GetInstanceData().MaxDistance = 4000.f;
 
 	// 追击 → 乱拳：目标进攻击距离且冷却就绪（双条件，冷却内留在追击态绕位走）
 	FStateTreeTransition& Strike = Chase.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Melee);
 	Strike.Priority = EStateTreeTransitionPriority::Medium;
-	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 200.f;
+	Strike.AddConditionWithOuter<FStateTreeTargetInRangeCondition>(&Chase).GetInstanceData().Range = 450.f;
 	Strike.AddConditionWithOuter<FStateTreeAttackReadyCondition>(&Chase).GetInstanceData().Cooldown = 1.8f;
 
-	// 乱拳 → 追击：收招继续追；目标丢失回随机漫游
+	// 乱拳 → 追击：收招继续追；目标丢失转原地待机
 	Melee.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Chase);
-	Melee.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Roam);
+	Melee.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
+
+	// 原地待机 → 追击：再看见目标（85% 放行，与漫游一致）
+	FStateTreeTransition& ReEngage = Idle.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
+	ReEngage.AddConditionWithOuter<FStateTreeRandomChanceCondition>(&Idle).GetInstanceData().Chance = 0.85f;
 
 	// 解卡 → 回随机漫游
 	Unstick.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
@@ -721,6 +806,17 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetN
 	if (ACyberEnemyAIController* AICCDO = Cast<ACyberEnemyAIController>(AICBlueprint->GeneratedClass->GetDefaultObject()))
 	{
 		AICCDO->EnemyStateTree = InStateTree;
+		// 预置 StateTreeComp 的 ref：组件 BeginPlay 自检（ValidateStateTreeReference）空 ref 会报
+		// "State Tree asset is not set" 且自启动失败；OnPossess 虽会补设，CDO 层面预置后即开即用
+		if (InStateTree)
+		{
+			if (UStateTreeAIComponent* STComp = AICCDO->FindComponentByClass<UStateTreeAIComponent>())
+			{
+				FStateTreeReference Ref;
+				Ref.SetStateTree(InStateTree);
+				STComp->SetStateTreeReference(Ref);
+			}
+		}
 		AICCDO->bDebugAutoBreakShield = bDebugAutoBreakShield;
 		AICCDO->Health = Health;
 		AICCDO->bDebugAutoTakeHit = bDebugAutoTakeHit;
@@ -738,13 +834,17 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetN
 			AuditorCDO->BackhandMontage = Montages.Backhand;
 			AuditorCDO->AoeMontage = Montages.Aoe;
 			AuditorCDO->GrabMontage = Montages.Grab;
+			// AOE 红圈预警（12-13 用户定稿，参考光遇冥龙）：陈昊天警告材质 + 引擎圆柱压扁地垫
+			AuditorCDO->AoeTelegraphMaterial = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Chen/Monsters/arbiter/M_WarningRig.M_WarningRig"));
+			AuditorCDO->AoeTelegraphMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+			AuditorCDO->AoeTelegraphRadius = GAuditorAoeRadiusCm;
 		}
 	}
 	FKismetEditorUtilities::CompileBlueprint(AICBlueprint);
 	return AICBlueprint;
 }
 
-UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText, const FColor& LabelColor, float MeshScale, UBlendSpace* LocomotionBlendSpace, USkeletalMesh* Mesh, UClass* AnimClass, const FString& MeshTransformSourceBP)
+UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText, const FColor& LabelColor, float MeshScale, UBlendSpace* LocomotionBlendSpace, USkeletalMesh* Mesh, UClass* AnimClass, const FString& MeshTransformSourceBP, bool bHovering, float CapsuleRadius, float CapsuleHalfHeight)
 {
 	// 父类 = 洪韵然的 BP_BaseEnemy（Core 框架）
 	UBlueprint* BaseEnemyBP = LoadObject<UBlueprint>(nullptr, TEXT("/Game/Core/BaseClasses/BP_BaseEnemy.BP_BaseEnemy"));
@@ -789,6 +889,21 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 		{
 			EnemyCharCDO->GetCharacterMovement()->MaxWalkSpeed = MaxWalkSpeed;
 		}
+		// 悬浮怪（裁决者设定飘行）标准方案：Flying 移动模式。
+		// 之前 GravityScale=0 的方案有致命坑：无地面支撑 → CharacterMovement 永远 Falling →
+		// PathFollowingComponent 挂起 Falling 移动请求等落地（永远等不到）→ 怪不动 →
+		// AntiStuck 判卡 → 解卡传送抽搐循环。Flying 无重力且 PathFollowing 正常驱动
+		if (bHovering && EnemyCharCDO->GetCharacterMovement())
+		{
+			UCharacterMovementComponent* HoverMove = EnemyCharCDO->GetCharacterMovement();
+			HoverMove->DefaultLandMovementMode = MOVE_Flying;
+			HoverMove->MaxFlySpeed = MaxWalkSpeed > 0.f ? MaxWalkSpeed : 600.f;
+			HoverMove->BrakingDecelerationFlying = 2000.f;
+			// 竖直姿态：不吃 controller 的 pitch/roll（SetFocus 朝地面目标会把悬浮身体压斜），只水平转身
+			EnemyCharCDO->bUseControllerRotationPitch = false;
+			EnemyCharCDO->bUseControllerRotationRoll = false;
+			EnemyCharCDO->bUseControllerRotationYaw = true;
+		}
 
 		// 挤压起跳根治：胶囊默认"可被踩踏"（CanCharacterStepUpOn），怪物互挤时会往对方胶囊上"踏上"一步，
 		// 观感 = 卡住时疯狂起跳，且位移持续让 AntiStuck 永不触发。禁掉怪物间踩踏后，硬卡 3s 由解卡 Warp 兜底接管
@@ -796,6 +911,14 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 		if (EnemyCharCDO->GetCapsuleComponent())
 		{
 			EnemyCharCDO->GetCapsuleComponent()->CanCharacterStepUpOn = ECB_No;
+		}
+
+		// 12-13 用户定稿：胶囊随体型一起烘焙（0 = 不动保持基线）。五怪统一 = 哨兵有效尺寸
+		// （半径 127.5 / 半高 330 = 旧基线 34/88 × 哨兵实例 3.75）——实例归一 ×1 后有效值即此值。
+		// 必须在下方网格体摆放之前设（摆放公式读胶囊半高）
+		if (CapsuleRadius > 0.f && CapsuleHalfHeight > 0.f && EnemyCharCDO->GetCapsuleComponent())
+		{
+			EnemyCharCDO->GetCapsuleComponent()->SetCapsuleSize(CapsuleRadius, CapsuleHalfHeight);
 		}
 
 		// 默认值：实体外观（出厂自带骨骼网格体，不再只是碰撞胶囊）
@@ -832,23 +955,34 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 				}
 			}
 
-			// 对齐胶囊体：优先读队友视觉壳 BP 里调好的 Mesh 相对变换（Chen 模型的正确 Z 下沉 + 朝向），
-			// 没给来源 BP 用通用公式：模型底部贴胶囊底部（适配原点在脚底/在模型中心的两种导入习惯——
-			// Catwalk 审计官原点在模型中心 Z[-12,12]，Manny/Chen 原点在脚底 Z[0,H]，公式两者通吃）
+			// 对齐胶囊体：12-13 实例归一后体型全在 BP 里（mesh 缩放 + 大胶囊），源 BP 的位置是
+			// 1× 网格 + 88 半高时代的偏移不再匹配——位置改用通用公式：模型底部贴胶囊底部
+			// （适配原点在脚底/在模型中心的两种导入习惯——Catwalk 审计官原点在模型中心
+			// Z[-12,12]，Manny/Chen 原点在脚底 Z[0,H]，公式两者通吃）。
+			// 朝向：队友源 BP 调好的值优先——12-15 修复：3375afc 烘自定义胶囊后源 BP 路径被
+			// CapsuleHalfHeight<=0 条件短路，硬编码 -90°（Manny 模板惯例）套在陈昊天模型上
+			// → 裁决者模型在胶囊里横 90°，AI 正对人但模型侧对（两关均现）；无源 BP 才回退 -90°
 			FVector MeshRelativeLocation = FVector::ZeroVector;
-			FRotator MeshRelativeRotation = FRotator::ZeroRotator;
-			const bool bHasTransform = !MeshTransformSourceBP.IsEmpty()
-				? GetMeshTransformFromBP(MeshTransformSourceBP, MeshRelativeLocation, MeshRelativeRotation)
-				: false;
-			if (!bHasTransform)
+			FRotator MeshRelativeRotation = FRotator(0.f, -90.f, 0.f); // 回退：模板角色朝向（UE 惯例 -90° 偏转）
+			bool bHasSourceRotation = false;
+			if (!MeshTransformSourceBP.IsEmpty())
 			{
-				const float CapsuleHalf = EnemyCharCDO->GetCapsuleComponent()
-					? EnemyCharCDO->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight() : 88.f;
-				const FBoxSphereBounds MeshBounds = MeshToBake->GetBounds();
-				const float MeshBottom = (MeshBounds.Origin.Z - MeshBounds.BoxExtent.Z) * FMath::Max(MeshScale, 0.1f);
-				MeshRelativeLocation = FVector(0.f, 0.f, -CapsuleHalf - MeshBottom);
-				MeshRelativeRotation = FRotator(0.f, -90.f, 0.f); // 模板角色朝向（UE 惯例 -90° 偏转）
+				FVector SourceLocation;
+				FRotator SourceRotation;
+				if (GetMeshTransformFromBP(MeshTransformSourceBP, SourceLocation, SourceRotation))
+				{
+					MeshRelativeRotation = SourceRotation;
+					bHasSourceRotation = true;
+				}
 			}
+			const float CapsuleHalf = EnemyCharCDO->GetCapsuleComponent()
+				? EnemyCharCDO->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight() : 88.f;
+			const FBoxSphereBounds MeshBounds = MeshToBake->GetBounds();
+			const float MeshBottom = (MeshBounds.Origin.Z - MeshBounds.BoxExtent.Z) * FMath::Max(MeshScale, 0.1f);
+			MeshRelativeLocation = FVector(0.f, 0.f, -CapsuleHalf - MeshBottom);
+			UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] %s mesh 朝向=%s（%s）相对Z=%.1f"),
+				*AssetName, *MeshRelativeRotation.ToString(),
+				bHasSourceRotation ? TEXT("源BP") : TEXT("回退-90°"), MeshRelativeLocation.Z);
 			EnemyMesh->SetRelativeLocation(MeshRelativeLocation, false);
 			EnemyMesh->SetRelativeRotation(MeshRelativeRotation, false);
 
@@ -1009,6 +1143,88 @@ namespace
 			Bounds.Origin.Z - Bounds.BoxExtent.Z, Bounds.Origin.Z + Bounds.BoxExtent.Z,
 			*RootBoneName, RootBindZ);
 	}
+
+	/** 探查辅助：dump 一个 EditorNode 的实例数据全部属性（名字=值 行）。
+	 *  原生任务参数在 Instance（FInstancedStruct）；蓝图节点才走 InstanceObject（UObject） */
+	void DumpStateTreeNode(const FStateTreeEditorNode& Node, const TCHAR* Prefix)
+	{
+		const UScriptStruct* TaskStruct = Node.Node.GetScriptStruct();
+		const FInstancedStruct& Inst = Node.Instance;
+		const UScriptStruct* InstStruct = Inst.GetScriptStruct();
+		if (InstStruct && Inst.GetMemory())
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   %s%s / 实例 %s"),
+				Prefix, TaskStruct ? *TaskStruct->GetName() : TEXT("?"), *InstStruct->GetName());
+			for (const FProperty* Prop = InstStruct->PropertyLink; Prop; Prop = Prop->PropertyLinkNext)
+			{
+				FString Value;
+				Prop->ExportTextItem_InContainer(Value, Inst.GetMemory(), nullptr, nullptr, PPF_None);
+				UE_LOG(LogTemp, Display, TEXT("[Probe]     %s=%s"), *Prop->GetName(), *Value);
+			}
+			return;
+		}
+		const UObject* Obj = Node.InstanceObject;
+		UE_LOG(LogTemp, Display, TEXT("[Probe]   %s%s"), Prefix, Obj ? *Obj->GetName() : TEXT("<无实例数据>"));
+		if (Obj)
+		{
+			for (const FProperty* Prop = Obj->GetClass()->PropertyLink; Prop; Prop = Prop->PropertyLinkNext)
+			{
+				FString Value;
+				Prop->ExportTextItem_InContainer(Value, Obj, nullptr, nullptr, PPF_None);
+				UE_LOG(LogTemp, Display, TEXT("[Probe]     %s=%s"), *Prop->GetName(), *Value);
+			}
+		}
+	}
+
+	/** 探查辅助：递归 dump 一个状态的任务 + 转换条件参数 */
+	void DumpStateTreeWalk(UStateTreeState* State)
+	{
+		if (!State)
+		{
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Probe] 状态[%s] 任务%d 转换%d"),
+			*State->Name.ToString(), State->Tasks.Num(), State->Transitions.Num());
+		for (const FStateTreeEditorNode& TaskNode : State->Tasks)
+		{
+			DumpStateTreeNode(TaskNode, TEXT("任务 "));
+		}
+		for (const FStateTreeTransition& Trans : State->Transitions)
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   转换→%s（触发 %d）"),
+				*Trans.State.Name.ToString(), static_cast<int32>(Trans.Trigger));
+			for (const FStateTreeEditorNode& CondNode : Trans.Conditions)
+			{
+				DumpStateTreeNode(CondNode, TEXT("    条件 "));
+			}
+		}
+		for (UStateTreeState* Child : State->Children)
+		{
+			DumpStateTreeWalk(Child);
+		}
+	}
+
+	/** 探查辅助：dump StateTree 全部状态/任务/转换条件的 InstanceData 参数（12-15 对照洪手改 ST_Predator 用） */
+	void DumpStateTreeParams(const FString& AssetPath)
+	{
+		UStateTree* Tree = LoadObject<UStateTree>(nullptr, *AssetPath);
+		if (!Tree)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Probe] StateTree 加载失败: %s"), *AssetPath);
+			return;
+		}
+		UStateTreeEditorData* Ed = Cast<UStateTreeEditorData>(Tree->EditorData.Get());
+		if (!Ed)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Probe] %s 无 EditorData"), *AssetPath);
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Probe] ===== %s 全参数 ====="), *Tree->GetName());
+		for (UStateTreeState* Root : Ed->SubTrees)
+		{
+			DumpStateTreeWalk(Root);
+		}
+	}
 }
 
 int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
@@ -1049,6 +1265,46 @@ int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/glitch/glitch_walk"));
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/swarm/swarm_move"));
 	DumpMeshSize(TEXT("/Game/Hong/Auditor/Catwalk_Idle_02"));
+
+	// 网格体朝向对照（12-15 裁决者侧对根因确认：源 BP 调好的朝向 vs 烘焙 CDO 实际朝向）
+	{
+		const TCHAR* SourceBPPaths[] = {
+			TEXT("/Game/Chen/Monsters/sentry/BP_Sentry.BP_Sentry"),
+			TEXT("/Game/Chen/Monsters/predator/BP_Predator.BP_Predator"),
+			TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter.BP_Arbiter"),
+			TEXT("/Game/Chen/Monsters/glitch/BP_Glitch.BP_Glitch"),
+		};
+		for (const TCHAR* BPPath : SourceBPPaths)
+		{
+			UBlueprint* SrcBP = LoadObject<UBlueprint>(nullptr, BPPath);
+			const ACharacter* SrcCDO = SrcBP && SrcBP->GeneratedClass
+				? Cast<ACharacter>(SrcBP->GeneratedClass->GetDefaultObject()) : nullptr;
+			const USkeletalMeshComponent* SrcMesh = SrcCDO ? SrcCDO->GetMesh() : nullptr;
+			UE_LOG(LogTemp, Display, TEXT("[Probe] 源BP %s mesh朝向 %s 相对Z %.1f"),
+				BPPath, SrcMesh ? *SrcMesh->GetRelativeRotation().ToString() : TEXT("<无mesh>"),
+				SrcMesh ? SrcMesh->GetRelativeLocation().Z : 0.f);
+		}
+		const TCHAR* BakedBPPaths[] = {
+			TEXT("/Game/XuTang/BP_Enemy_Sentinel.BP_Enemy_Sentinel"),
+			TEXT("/Game/XuTang/BP_Enemy_Predator.BP_Enemy_Predator"),
+			TEXT("/Game/XuTang/BP_Enemy_Arbiter.BP_Enemy_Arbiter"),
+			TEXT("/Game/XuTang/BP_Enemy_Glitch.BP_Enemy_Glitch"),
+			TEXT("/Game/XuTang/BP_Enemy_Auditor.BP_Enemy_Auditor"),
+		};
+		for (const TCHAR* BPPath : BakedBPPaths)
+		{
+			UBlueprint* BakedBP = LoadObject<UBlueprint>(nullptr, BPPath);
+			const ACharacter* BakedCDO = BakedBP && BakedBP->GeneratedClass
+				? Cast<ACharacter>(BakedBP->GeneratedClass->GetDefaultObject()) : nullptr;
+			const USkeletalMeshComponent* BakedMesh = BakedCDO ? BakedCDO->GetMesh() : nullptr;
+			UE_LOG(LogTemp, Display, TEXT("[Probe] 烘焙BP %s mesh朝向 %s 相对Z %.1f"),
+				BPPath, BakedMesh ? *BakedMesh->GetRelativeRotation().ToString() : TEXT("<无mesh>"),
+				BakedMesh ? BakedMesh->GetRelativeLocation().Z : 0.f);
+		}
+	}
+
+	// StateTree 全参数 dump（12-15：洪 856e76c 手改了烘焙资产 ST_Predator——重烘焙前把他的调参倒进 commandlet）
+	DumpStateTreeParams(TEXT("/Game/XuTang/ST_Predator.ST_Predator"));
 
 	// L_Test_AI 已摆实例的真实状态（实例固化的 mesh/scale 是否跟上了新 CDO）
 	{
@@ -1107,10 +1363,11 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	// 正式表现（陈昊天资产接线）：sentry_body 模型 + Move 步态 + Ram 挥击；Chen 未提供受击/死亡动画（留空不播）
+	// 正式表现（陈昊天资产接线）：sentry_body 模型 + Move 步态 + RangedAttack 激光远程
+	// （12-12 用户定稿哨兵远程化：原 Ram 近战冲撞换 RangedAttack，配 AN_EyeLaser/NS_EyeCharge 资产待接特效）
 	USkeletalMesh* SentryMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/sentry/sentry_body"));
 	UAnimSequence* SentryWalk = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/sentry/Move"), SentryMesh ? SentryMesh->GetSkeleton() : nullptr);
-	UAnimSequence* SentryStrike = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/sentry/Ram"), SentryMesh ? SentryMesh->GetSkeleton() : nullptr);
+	UAnimSequence* SentryStrike = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/sentry/RangedAttack"), SentryMesh ? SentryMesh->GetSkeleton() : nullptr);
 	UBlendSpace1D* PatrolBS = BuildSingleAnimBlendSpace(TEXT("BS_Sentinel_Patrol"), SentryWalk, 500.f);
 	if (!PatrolBS || !SaveAsset(PatrolBS))
 	{
@@ -1125,7 +1382,8 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* SentinelPawn = BuildEnemyPawn(SentinelAIC, TEXT("BP_Enemy_Sentinel"), 0.f, true, TEXT("Sentinel"), FColor(200, 200, 255), 1.0f, PatrolBS, SentryMesh, nullptr, TEXT("/Game/Chen/Monsters/sentry/BP_Sentry"));
+	// 12-13 实例归一定稿：体型烘进 BP（mesh 3.75 = 原 1.0×实例 3.75），胶囊统一哨兵有效尺寸 127.5/330
+	UBlueprint* SentinelPawn = BuildEnemyPawn(SentinelAIC, TEXT("BP_Enemy_Sentinel"), 1200.f, true, TEXT("Sentinel"), FColor(200, 200, 255), 3.75f, PatrolBS, SentryMesh, nullptr, TEXT("/Game/Chen/Monsters/sentry/BP_Sentry"), false, 127.5f, 330.f);
 	if (!SentinelPawn || !SaveAsset(SentinelPawn))
 	{
 		return 1;
@@ -1155,7 +1413,10 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 420.f, false, TEXT("Predator"), FColor(255, 70, 0), 1.0f, ProwlBS, PredatorMesh, nullptr, TEXT("/Game/Chen/Monsters/predator/BP_Predator"));
+	// 12-13 实例归一定稿：体型烘进 BP（mesh 3.38 = 原 1.0×实例 3.38），胶囊统一哨兵有效尺寸 127.5/330
+	// 12-13 用户定稿：掠食者趴姿本体仅 338cm 高，胶囊半高 330→170（胶囊顶贴身体顶）——
+	// 原统一 330 时上半截 322cm 全是空气：命中体积虚高、感知视线从空中发出
+	UBlueprint* PredatorPawn = BuildEnemyPawn(PredatorAIC, TEXT("BP_Enemy_Predator"), 840.f, false, TEXT("Predator"), FColor(255, 70, 0), 3.38f, ProwlBS, PredatorMesh, nullptr, TEXT("/Game/Chen/Monsters/predator/BP_Predator"), false, 127.5f, 170.f);
 	if (!PredatorPawn || !SaveAsset(PredatorPawn))
 	{
 		return 1;
@@ -1187,7 +1448,8 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* ArbiterPawn = BuildEnemyPawn(ArbiterAIC, TEXT("BP_Enemy_Arbiter"), 0.f, false, TEXT("Arbiter"), FColor(0, 150, 255), 1.0f, PlodBS, ArbiterMesh, nullptr, TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter"));
+	// 12-13 实例归一定稿：体型烘进 BP（mesh 3.0 = 原 1.0×实例 3.0），胶囊统一哨兵有效尺寸 127.5/330
+	UBlueprint* ArbiterPawn = BuildEnemyPawn(ArbiterAIC, TEXT("BP_Enemy_Arbiter"), 1200.f, false, TEXT("Arbiter"), FColor(0, 150, 255), 3.0f, PlodBS, ArbiterMesh, nullptr, TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter"), true, 127.5f, 330.f);
 	if (!ArbiterPawn || !SaveAsset(ArbiterPawn))
 	{
 		return 1;
@@ -1216,10 +1478,12 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return Anim ? FMath::Min(Anim->GetPlayLength() * Ratio, 1.2f) : 0.5f;
 	};
-	UAnimMontage* PunchMontage = BuildAttackMontage(TEXT("AM_Auditor_Punch"), PunchAnim, NotifyAt(PunchAnim, 0.4f), 220.f, 20, false, 0.f, false, AuditorSkeleton);
-	UAnimMontage* BackhandMontage = BuildAttackMontage(TEXT("AM_Auditor_Backhand"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 240.f, 20, false, 0.f, false, AuditorSkeleton);
-	UAnimMontage* AoeMontage = BuildAttackMontage(TEXT("AM_Auditor_AOE"), AoeAnim, NotifyAt(AoeAnim, 0.55f), 0.f, 25, true, 320.f, false, AuditorSkeleton);
-	UAnimMontage* GrabMontage = BuildAttackMontage(TEXT("AM_Auditor_Grab"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 260.f, 10, false, 0.f, true, AuditorSkeleton);
+	// 12-13 修：命中距离抬到 ≥ 选型距离（原 220/240/320/260 是 1x 旧值——x2 计划只调了选型没调命中，
+	// boss 停在 400 外四招全够不着 = "出招永远落空"）。不变式：追停 400 ≤ 选型 ≤ 命中
+	UAnimMontage* PunchMontage = BuildAttackMontage(TEXT("AM_Auditor_Punch"), PunchAnim, NotifyAt(PunchAnim, 0.4f), 480.f, 20, false, 0.f, false, AuditorSkeleton);
+	UAnimMontage* BackhandMontage = BuildAttackMontage(TEXT("AM_Auditor_Backhand"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 520.f, 20, false, 0.f, false, AuditorSkeleton);
+	UAnimMontage* AoeMontage = BuildAttackMontage(TEXT("AM_Auditor_AOE"), AoeAnim, NotifyAt(AoeAnim, 0.55f), 0.f, 25, true, GAuditorAoeRadiusCm, false, AuditorSkeleton);
+	UAnimMontage* GrabMontage = BuildAttackMontage(TEXT("AM_Auditor_Grab"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 560.f, 10, false, 0.f, true, AuditorSkeleton);
 	if (!PunchMontage || !BackhandMontage || !AoeMontage || !GrabMontage
 		|| !SaveAsset(PunchMontage) || !SaveAsset(BackhandMontage) || !SaveAsset(AoeMontage) || !SaveAsset(GrabMontage))
 	{
@@ -1254,7 +1518,10 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 0.f, false, TEXT("Auditor"), FColor(220, 0, 255), 7.5f, nullptr, AuditorMesh, AuditorAnimClass);
+	// 12-13 用户定稿：审计官体型再翻倍 7.5→15（大 boss 观感，只缩 Mesh 不缩胶囊）
+	// 12-13 实例归一定稿：mesh 7.5 不变，实例 0.5→1 = 体型翻倍（原有效 3.75 → 7.5）；
+	// 胶囊统一哨兵有效尺寸 127.5/330（原实例 0.5 时有效半径才 17，大 boss 碰撞体最小）
+	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 1200.f, false, TEXT("Auditor"), FColor(220, 0, 255), 7.5f, nullptr, AuditorMesh, AuditorAnimClass, TEXT(""), false, 127.5f, 330.f);
 	if (!AuditorPawn || !SaveAsset(AuditorPawn))
 	{
 		return 1;
@@ -1287,7 +1554,8 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 0.f, false, TEXT("Glitch"), FColor(0, 255, 255), 1.0f, StaggerBS, GlitchMesh, nullptr, TEXT("/Game/Chen/Monsters/glitch/BP_Glitch"));
+	// 12-13 实例归一定稿：体型烘进 BP（mesh 2.0 = 原 1.0×实例 2.0），胶囊统一哨兵有效尺寸 127.5/330
+	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 1200.f, false, TEXT("Glitch"), FColor(0, 255, 255), 2.0f, StaggerBS, GlitchMesh, nullptr, TEXT("/Game/Chen/Monsters/glitch/BP_Glitch"), false, 127.5f, 330.f);
 	if (!GlitchPawn || !SaveAsset(GlitchPawn))
 	{
 		return 1;

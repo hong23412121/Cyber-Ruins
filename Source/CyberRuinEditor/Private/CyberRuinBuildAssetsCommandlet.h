@@ -100,7 +100,7 @@ private:
 	 * AnimClass 非空时网格体挂正式 AnimBP（审计官 ABP_Auditor；此时 LocomotionBlendSpace 应为空走 ABP 模式）。
 	 * MeshTransformSourceBP 非空时从该 BP 读队友调好的 Mesh 相对变换（对齐胶囊体），空则回退模板角色变换。
 	 */
-	class UBlueprint* BuildEnemyPawn(class UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText = FString(), const FColor& LabelColor = FColor::White, float MeshScale = 1.f, class UBlendSpace* LocomotionBlendSpace = nullptr, class USkeletalMesh* Mesh = nullptr, class UClass* AnimClass = nullptr, const FString& MeshTransformSourceBP = FString());
+	class UBlueprint* BuildEnemyPawn(class UBlueprint* InAICBlueprint, const FString& AssetName, float MaxWalkSpeed, bool bAddPatrolRoute, const FString& LabelText = FString(), const FColor& LabelColor = FColor::White, float MeshScale = 1.f, class UBlendSpace* LocomotionBlendSpace = nullptr, class USkeletalMesh* Mesh = nullptr, class UClass* AnimClass = nullptr, const FString& MeshTransformSourceBP = FString(), bool bHovering = false, float CapsuleRadius = 0.f, float CapsuleHalfHeight = 0.f);
 
 	/**
 	 * 程序生成"纯走"1D 混合空间：MF_Unarmed_Walk_Fwd 拉伸铺满 [0, MaxSpeed]（越界速度被钳制），

@@ -7,6 +7,9 @@
 class UAnimMontage;
 class APawn;
 class ACyberAuditorAIController;
+class UMaterialInterface;
+class UStaticMesh;
+class UStaticMeshComponent;
 
 /**
  * 审计官相位（设定：Dormant 潜伏 → Harass 力场骚扰 → Execute 狂暴清算）。
@@ -99,6 +102,19 @@ public:
 	UPROPERTY(EditAnywhere, Category = "AI|审计官")
 	TObjectPtr<UAnimMontage> GrabMontage = nullptr;
 
+	// ---------- AOE 红圈预警（12-13 用户定稿：参考光遇冥龙——出招亮圈，生效帧熄灭） ----------
+	/** 预警圈材质（commandlet 烘焙接线：陈昊天 M_WarningRig） */
+	UPROPERTY(EditAnywhere, Category = "AI|审计官")
+	TObjectPtr<UMaterialInterface> AoeTelegraphMaterial = nullptr;
+
+	/** 预警圈网格（commandlet 烘焙接线：引擎 BasicShapes/Cylinder 压扁成地面圆盘） */
+	UPROPERTY(EditAnywhere, Category = "AI|审计官")
+	TObjectPtr<UStaticMesh> AoeTelegraphMesh = nullptr;
+
+	/** 预警圈半径(cm)：与烘焙进 AOE 蒙太奇生效帧通知的 AoeRadius 同源（commandlet 同一处设置） */
+	UPROPERTY(EditAnywhere, Category = "AI|审计官")
+	float AoeTelegraphRadius = 900.f;
+
 	// ---------- 力场/回舱/狂暴参数（全部可调） ----------
 	/** 击退值满值（力场期累计受伤达此值回舱）：玩家单发 20 → 5 发回舱 */
 	UPROPERTY(EditAnywhere, Category = "AI|审计官")
@@ -163,4 +179,12 @@ private:
 
 	/** 勾取臂暂存的被抢遗物标识（死亡时掉落返还；BP 侧回填） */
 	TArray<FName> StolenRelics;
+
+	/** AOE 红圈预警：出招亮（脚底地面圆盘，半径=判定圈），生效帧/回舱/死亡熄灭 */
+	void ShowAoeTelegraph();
+	void HideAoeTelegraph();
+
+	/** 预警圆盘组件（懒建，随 Pawn 销毁） */
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> AoeTelegraphComp = nullptr;
 };

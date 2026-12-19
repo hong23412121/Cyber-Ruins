@@ -145,7 +145,7 @@ protected:
 	virtual void Die();
 
 	/** 一次性播放动画/蒙太奇（单节点模式）：非循环播完 Tick 自动恢复跑动混合；上一发没播完则跳过（审计官攻击蒙太奇共用此通路） */
-	void PlayOneShot(UAnimationAsset* Anim);
+	void PlayOneShot(UAnimationAsset* Anim, float PlayRate = 1.f);
 
 	/**
 	 * 引擎伤害入口（玩家武器走 UGameplayStatics::ApplyDamage → OnTakeAnyDamage）：弹道已判定命中，

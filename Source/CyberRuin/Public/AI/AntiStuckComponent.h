@@ -34,6 +34,14 @@ public:
 	UPROPERTY(EditAnywhere, Category = "AntiStuck", Meta = (ClampMin = "0.1"))
 	float MaxStuckSeconds = 3.f;
 
+	/** 解卡传送后调用：清零卡死计时——给挪窝后的位置完整判定窗口，
+	 * 防"传送成功→仍判卡死→原地再传"自循环（12-13 审计官日志实锤：Z 430→430 每帧连传 5 次） */
+	void ResetStuck()
+	{
+		StuckTime = 0.f;
+		bStuck = false;
+	}
+
 private:
 	FVector LastLocation = FVector::ZeroVector;
 	float StuckTime = 0.f;
