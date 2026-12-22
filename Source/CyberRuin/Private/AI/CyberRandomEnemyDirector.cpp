@@ -372,7 +372,7 @@ void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
 			return;
 		}
 	}
-	const FVector GlowLoc = Container->GetActorLocation() + FVector(0.f, 0.f, 105.f);
+	const FVector GlowLoc = Container->GetActorLocation() + FVector(0.f, 0.f, 180.f);
 	APointLight* Light = World->SpawnActor<APointLight>(GlowLoc, FRotator::ZeroRotator);
 	if (!Light)
 	{
@@ -382,8 +382,8 @@ void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
 	Light->SetActorLabel(TEXT("LootBlueGlow"));
 	if (UPointLightComponent* LC = Light->FindComponentByClass<UPointLightComponent>())
 	{
-		LC->SetIntensity(6.0f);
-		LC->SetAttenuationRadius(900.f);
+		LC->SetIntensity(8.0f);
+		LC->SetAttenuationRadius(1400.f);
 		LC->SetLightColor(FLinearColor(0.22f, 0.62f, 1.0f));
 		LC->SetCastShadows(false);
 		LC->SetSourceRadius(30.f);
@@ -520,7 +520,7 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 			if (bTooClose) continue;
 			const FVector CheckCenter = Proj.Location + FVector(0.f, 0.f, 60.f);
 			if (World->OverlapBlockingTestByChannel(CheckCenter, FQuat::Identity, ECC_Pawn,
-				FCollisionShape::MakeSphere(70.f)))
+				FCollisionShape::MakeSphere(240.f)))
 			{
 				continue;
 			}
@@ -536,13 +536,13 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 	for (AActor* Box : TopBoxes) PlaceLoot(Box, TopCenters, TopFloorZ);
 	for (AActor* Box : MidBoxes) PlaceLoot(Box, MidCenters, MidFloorZ);
 
-	// 5) 散落物资统一放大（mesh 相对缩放 0.3 -> 0.85，约 121×87×74cm）并避开出生点安全圈
+	// 5) 散落物资按 4 倍角色尺度放大（mesh 相对缩放 0.3 -> 1.7，约 242×174×148cm）并避开出生点安全圈
 	for (AActor* Item : Items)
 	{
 		if (!IsValid(Item)) continue;
 		if (UStaticMeshComponent* ItemMesh = Item->FindComponentByClass<UStaticMeshComponent>())
 		{
-			ItemMesh->SetRelativeScale3D(FVector(0.85f));
+			ItemMesh->SetRelativeScale3D(FVector(1.7f));
 		}
 		const FVector Loc = Item->GetActorLocation();
 		if (bHasStart && FMath::Abs(Loc.Z - TopFloorZ) < LayerZTolerance

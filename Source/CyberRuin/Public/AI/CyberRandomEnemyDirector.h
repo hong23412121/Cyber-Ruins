@@ -117,9 +117,9 @@ public:
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	int32 MidLootCount = 8;
 
-	/** 宝箱统一 Actor Scale：mesh 本体 100×99×58cm、组件相对缩放 1.45，1.8 => 约 260×259×150cm（第三人称视角下正常大型补给箱尺寸） */
+	/** 宝箱统一 Actor Scale：主角实际缩放 4 倍（身高约 720cm），5.0 => 可见网格约 725×719×418cm（高度到角色胯骨/腰线） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	float LootContainerScale = 1.8f;
+	float LootContainerScale = 5.0f;
 
 	/** 单个宝箱周围生成的怪物数量（用户定稿：1~2 只，不再密密麻麻） */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
