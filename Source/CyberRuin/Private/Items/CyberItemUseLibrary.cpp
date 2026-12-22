@@ -180,3 +180,79 @@ FString UCyberItemUseLibrary::UseBagItem(int32 Index)
 	UE_LOG(LogTemp, Display, TEXT("[UseBagItem] %s"), *Msg);
 	return Msg;
 }
+
+FString UCyberItemUseLibrary::AddBagItem(int32 Index, int32 Count)
+{
+	if (Index < 0 || Index > 3 || Count <= 0)
+	{
+		return TEXT("无效的物资或数量");
+	}
+
+	UWorld* World = nullptr;
+	if (GEngine)
+	{
+		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+		{
+			if (Ctx.World() && Ctx.WorldType == EWorldType::PIE)
+			{
+				World = Ctx.World();
+				break;
+			}
+			if (Ctx.World() && !World)
+			{
+				World = Ctx.World();
+			}
+		}
+	}
+	if (!World)
+	{
+		return TEXT("当前不在游戏中");
+	}
+
+	static const TCHAR* const ItemAssetPaths[4] = {
+		TEXT("/Game/XuTang/Items/Data/DA_MedGel.DA_MedGel"),
+		TEXT("/Game/XuTang/Items/Data/DA_MilitaryBattery.DA_MilitaryBattery"),
+		TEXT("/Game/XuTang/Items/Data/DA_ProtoChip.DA_ProtoChip"),
+		TEXT("/Game/XuTang/Items/Data/DA_RelicCore.DA_RelicCore")
+	};
+	UObject* ItemObj = LoadObject<UObject>(nullptr, ItemAssetPaths[Index]);
+	APawn* Player = UGameplayStatics::GetPlayerPawn(World, 0);
+	FObjectProperty* CompProp = Player ? FindFProperty<FObjectProperty>(Player->GetClass(), TEXT("BP_InventoryComponent")) : nullptr;
+	UObject* CompObj = CompProp ? CompProp->GetObjectPropertyValue_InContainer(Player) : nullptr;
+	if (!ItemObj || !CompObj)
+	{
+		return TEXT("背包组件或物资资产不可用");
+	}
+
+	// 反射调用 BP_InventoryComponent.TryAddItem(NewItem, Count)，成功路径自带 EV_AutoSyncBag 同步存档
+	UFunction* AddFn = CompObj->FindFunction(TEXT("TryAddItem"));
+	if (!AddFn)
+	{
+		return TEXT("背包没有 TryAddItem 函数");
+	}
+	uint8* Parms = (uint8*)FMemory::Malloc(AddFn->ParmsSize);
+	FMemory::Memzero(Parms, AddFn->ParmsSize);
+	for (TFieldIterator<FProperty> It(AddFn); It; ++It)
+	{
+		FProperty* Prop = *It;
+		if (Prop->HasAnyPropertyFlags(CPF_ReturnParm)) continue;
+		if (FObjectProperty* ObjProp = CastField<FObjectProperty>(Prop))
+		{
+			ObjProp->SetObjectPropertyValue_InContainer(Parms, ItemObj);
+		}
+		else if (FSoftObjectProperty* SoftProp = CastField<FSoftObjectProperty>(Prop))
+		{
+			SoftProp->SetPropertyValue_InContainer(Parms, FSoftObjectPtr(ItemObj));
+		}
+		else if (FIntProperty* IntProp = CastField<FIntProperty>(Prop))
+		{
+			IntProp->SetPropertyValue_InContainer(Parms, Count);
+		}
+	}
+	CompObj->ProcessEvent(AddFn, Parms);
+	FMemory::Free(Parms);
+
+	const FString Msg = FString::Printf(TEXT("已添加 %s ×%d"), ItemNames[Index], Count);
+	UE_LOG(LogTemp, Display, TEXT("[AddBagItem] %s"), *Msg);
+	return Msg;
+}

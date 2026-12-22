@@ -17,4 +17,8 @@ public:
 	/** 使用背包第 Index 种物资，扣存档数量并立即生效；返回给玩家的中文提示 */
 	UFUNCTION(BlueprintCallable, Category = "Inventory|Use")
 	static FString UseBagItem(int32 Index);
+
+	/** 向背包添加第 Index 种物资（走 TryAddItem 并触发自动同步）；返回中文提示 */
+	UFUNCTION(BlueprintCallable, Category = "Inventory|Use")
+	static FString AddBagItem(int32 Index, int32 Count);
 };

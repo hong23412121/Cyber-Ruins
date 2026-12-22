@@ -213,14 +213,39 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 		return NAME_None;
 	}
 
-	// 2. 背包 Items 数组（ST_InventoryItem{ ItemData(SoftObject→DA_LootItemBase), Quantity(int) }）
+	// 2. 背包 Items 数组（ST_InventoryItem{ ItemData, Quantity }）
+	// 注意：ST_InventoryItem 是蓝图 UserDefinedStruct，运行期 FProperty 名带 GUID 后缀
+	//（实锤 ItemData_2_80371C... / Quantity_5_9F86...），精确按 "ItemData" 查会恒为空，故按前缀匹配。
+	auto FindUDTFieldByPrefix = [](const UStruct* S, const TCHAR* Prefix) -> FProperty*
+	{
+		if (!S) return nullptr;
+		for (TFieldIterator<FProperty> It(S); It; ++It)
+		{
+			if (It->GetName().StartsWith(Prefix)) return *It;
+		}
+		return nullptr;
+	};
 	FArrayProperty* ItemsProp = FindFProperty<FArrayProperty>(CompObj->GetClass(), TEXT("Items"));
 	FStructProperty* ElemStructProp = ItemsProp ? CastField<FStructProperty>(ItemsProp->Inner) : nullptr;
-	FSoftObjectProperty* DataProp = ElemStructProp ? FindFProperty<FSoftObjectProperty>(ElemStructProp->Struct, TEXT("ItemData")) : nullptr;
-	FIntProperty* QtyProp = ElemStructProp ? FindFProperty<FIntProperty>(ElemStructProp->Struct, TEXT("Quantity")) : nullptr;
-	if (!ItemsProp || !ElemStructProp || !DataProp || !QtyProp)
+	FProperty* DataProp = ElemStructProp ? FindUDTFieldByPrefix(ElemStructProp->Struct, TEXT("ItemData")) : nullptr;
+	FSoftObjectProperty* DataSoftProp = CastField<FSoftObjectProperty>(DataProp);
+	FObjectProperty* DataObjProp = CastField<FObjectProperty>(DataProp);
+	FIntProperty* QtyProp = CastField<FIntProperty>(ElemStructProp ? FindUDTFieldByPrefix(ElemStructProp->Struct, TEXT("Quantity")) : nullptr);
+	if (!ItemsProp || !ElemStructProp || (!DataSoftProp && !DataObjProp) || !QtyProp)
 	{
-		UE_LOG(LogTemp, Display, TEXT("[审计官] %s 的背包结构与预期不符（缺 Items/ItemData/Quantity），勾取臂落空"), *GetNameSafe(Target));
+		UE_LOG(LogTemp, Warning, TEXT("[审计官] %s 的背包结构与预期不符（Items=%s, Elem=%s, ItemDataSoft=%d, ItemDataObj=%d, Quantity=%s），勾取臂落空"),
+			*GetNameSafe(Target),
+			ItemsProp ? *ItemsProp->GetClass()->GetName() : TEXT("null"),
+			ElemStructProp ? *GetNameSafe(ElemStructProp->Struct) : TEXT("null"),
+			DataSoftProp ? 1 : 0, DataObjProp ? 1 : 0,
+			QtyProp ? *QtyProp->GetClass()->GetName() : TEXT("null"));
+		if (ElemStructProp)
+		{
+			for (TFieldIterator<FProperty> It(ElemStructProp->Struct); It; ++It)
+			{
+				UE_LOG(LogTemp, Display, TEXT("[审计官]   ST 字段 %s : %s"), *It->GetName(), *It->GetClass()->GetName());
+			}
+		}
 		return NAME_None;
 	}
 
@@ -233,13 +258,19 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 	for (int32 Index = 0; Index < ItemsHelper.Num(); ++Index)
 	{
 		uint8* Elem = ItemsHelper.GetRawPtr(Index);
-		UObject* ItemData = DataProp->GetPropertyValue_InContainer(Elem).LoadSynchronous();
+		UObject* ItemData = DataSoftProp
+			? DataSoftProp->GetPropertyValue_InContainer(Elem).LoadSynchronous()
+			: DataObjProp->GetObjectPropertyValue_InContainer(Elem);
 		if (!ItemData)
 		{
 			continue;
 		}
-		FUInt64Property* ValueProp = FindFProperty<FUInt64Property>(ItemData->GetClass(), TEXT("Value"));
-		const int64 ItemValue = ValueProp ? static_cast<int64>(ValueProp->GetPropertyValue_InContainer(ItemData)) : 0;
+		FUInt64Property* ValueU64 = FindFProperty<FUInt64Property>(ItemData->GetClass(), TEXT("Value"));
+		FIntProperty* ValueInt = FindFProperty<FIntProperty>(ItemData->GetClass(), TEXT("Value"));
+		FDoubleProperty* ValueDbl = FindFProperty<FDoubleProperty>(ItemData->GetClass(), TEXT("Value"));
+		const int64 ItemValue = ValueU64 ? static_cast<int64>(ValueU64->GetPropertyValue_InContainer(ItemData))
+			: ValueInt ? static_cast<int64>(ValueInt->GetPropertyValue_InContainer(ItemData))
+			: ValueDbl ? static_cast<int64>(ValueDbl->GetPropertyValue_InContainer(ItemData)) : 0;
 		const int32 Quantity = FMath::Max(QtyProp->GetPropertyValue_InContainer(Elem), 1);
 		const int64 TotalValue = ItemValue * Quantity;
 		if (TotalValue > BestTotalValue)
@@ -256,34 +287,42 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 		return NAME_None;
 	}
 
-	// 4. 调 BP_InventoryComponent.RemoveItem(Item, Count) 移除（蓝图函数反射调用）
-	UFunction* RemoveFn = CompObj->FindFunction(TEXT("RemoveItem"));
-	if (!RemoveFn)
+	// 4. 直接从 Items 数组扣除，避开 BP_InventoryComponent.RemoveItem 的蓝图缺陷
+	//（RemoveItem 在 ForEachLoop 循环体内直接 Remove Index 删除当前元素，会在大量扣除时
+	//  造成迭代错位/UMG 读取脏数组崩溃；且部分扣除分支 Set Array Elem 的 exec 引脚未接线）
+	int32 BestIndex = INDEX_NONE;
+	for (int32 Index = 0; Index < ItemsHelper.Num(); ++Index)
 	{
-		UE_LOG(LogTemp, Display, TEXT("[审计官] %s 的背包没有 RemoveItem 函数，勾取臂落空"), *GetNameSafe(Target));
+		uint8* Elem = ItemsHelper.GetRawPtr(Index);
+		UObject* ItemData = DataSoftProp
+			? DataSoftProp->GetPropertyValue_InContainer(Elem).LoadSynchronous()
+			: DataObjProp->GetObjectPropertyValue_InContainer(Elem);
+		if (ItemData == BestItemData)
+		{
+			BestIndex = Index;
+			break;
+		}
+	}
+	if (BestIndex == INDEX_NONE)
+	{
 		return NAME_None;
 	}
-
-	uint8* Parms = (uint8*)FMemory::Malloc(RemoveFn->ParmsSize);
-	FMemory::Memzero(Parms, RemoveFn->ParmsSize);
-	for (TFieldIterator<FProperty> It(RemoveFn); It; ++It)
+	uint8* BestElem = ItemsHelper.GetRawPtr(BestIndex);
+	const int32 CurrentQty = QtyProp->GetPropertyValue_InContainer(BestElem);
+	if (CurrentQty <= BestQuantity)
 	{
-		FProperty* Prop = *It;
-		if (Prop->HasAnyPropertyFlags(CPF_ReturnParm))
-		{
-			continue;
-		}
-		if (FObjectProperty* ObjProp = CastField<FObjectProperty>(Prop))
-		{
-			ObjProp->SetObjectPropertyValue_InContainer(Parms, BestItemData);
-		}
-		else if (FIntProperty* IntProp = CastField<FIntProperty>(Prop))
-		{
-			IntProp->SetPropertyValue_InContainer(Parms, BestQuantity);
-		}
+		ItemsHelper.RemoveValues(BestIndex, 1);
 	}
-	CompObj->ProcessEvent(RemoveFn, Parms);
-	FMemory::Free(Parms);
+	else
+	{
+		QtyProp->SetPropertyValue_InContainer(BestElem, CurrentQty - BestQuantity);
+	}
+
+	// 5. 调 EV_AutoSyncBag 同步背包→存档（与蓝图 RemoveItem 成功链一致）
+	if (UFunction* SyncFn = CompObj->FindFunction(TEXT("EV_AutoSyncBag")))
+	{
+		CompObj->ProcessEvent(SyncFn, nullptr);
+	}
 
 	UE_LOG(LogTemp, Warning, TEXT("[审计官] 勾取臂从 %s 背包抢走最贵物品 %s ×%d（总价 %lld）"),
 		*GetNameSafe(Target), *BestItemData->GetName(), BestQuantity, BestTotalValue);
