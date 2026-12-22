@@ -8,6 +8,7 @@
 #include "EngineUtils.h"
 #include "Engine/World.h"
 #include "Components/PointLightComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerStart.h"
 #include "NavigationSystem.h"
@@ -371,7 +372,7 @@ void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
 			return;
 		}
 	}
-	const FVector GlowLoc = Container->GetActorLocation() + FVector(0.f, 0.f, 65.f);
+	const FVector GlowLoc = Container->GetActorLocation() + FVector(0.f, 0.f, 105.f);
 	APointLight* Light = World->SpawnActor<APointLight>(GlowLoc, FRotator::ZeroRotator);
 	if (!Light)
 	{
@@ -381,8 +382,8 @@ void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
 	Light->SetActorLabel(TEXT("LootBlueGlow"));
 	if (UPointLightComponent* LC = Light->FindComponentByClass<UPointLightComponent>())
 	{
-		LC->SetIntensity(3.5f);
-		LC->SetAttenuationRadius(520.f);
+		LC->SetIntensity(6.0f);
+		LC->SetAttenuationRadius(900.f);
 		LC->SetLightColor(FLinearColor(0.22f, 0.62f, 1.0f));
 		LC->SetCastShadows(false);
 		LC->SetSourceRadius(30.f);
@@ -535,10 +536,14 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 	for (AActor* Box : TopBoxes) PlaceLoot(Box, TopCenters, TopFloorZ);
 	for (AActor* Box : MidBoxes) PlaceLoot(Box, MidCenters, MidFloorZ);
 
-	// 5) 顶层散落物资避开出生点安全圈
+	// 5) 散落物资统一放大（mesh 相对缩放 0.3 -> 0.85，约 121×87×74cm）并避开出生点安全圈
 	for (AActor* Item : Items)
 	{
 		if (!IsValid(Item)) continue;
+		if (UStaticMeshComponent* ItemMesh = Item->FindComponentByClass<UStaticMeshComponent>())
+		{
+			ItemMesh->SetRelativeScale3D(FVector(0.85f));
+		}
 		const FVector Loc = Item->GetActorLocation();
 		if (bHasStart && FMath::Abs(Loc.Z - TopFloorZ) < LayerZTolerance
 			&& FVector::Dist2D(Loc, StartLoc) < PlayerStartSafeRadius)
