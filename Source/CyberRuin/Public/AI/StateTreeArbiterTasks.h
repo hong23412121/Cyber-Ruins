@@ -33,23 +33,18 @@ struct CYBERRUIN_API FStateTreeArbiterGuardTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	int32 FireDamage = 10;
 
-	/** 调试：持续可见多少秒自动破盾（真破盾事件由 Gameplay 层接手后可关） */
-	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float DebugBreakSeconds = 6.f;
-
 	/** 运行期：开火日志节流 */
 	UPROPERTY(Transient)
 	float LastFireLogTime = -1.f;
-
-	/** 运行期：目标连续可见累计（调试自动破盾用） */
-	UPROPERTY(Transient)
-	float VisibleAccum = 0.f;
 };
 
 /**
- * 守盾警戒（方案 §11.4 裁决者默认态）：站在岗位上，目标可见就面朝并在射程内"开火"（测试期打日志）；
- * 盾未破永远不主动追（追杀转换由 IsShieldBroken 条件门槛控制）；
- * 离岗超距走回岗位点；调试模式连续贴近可见 DebugBreakSeconds 秒自动破盾，形成"守盾→追杀→回岗"可观测循环。
+ * 守盾警戒（方案 §11.4 裁决者默认态）：站在岗位上，目标可见就面朝并在射程内开火；
+ * 目标可见但超出射程 → 树级 HasTarget+BeyondRange 转换放行追杀逼近（12-22"够不着就追"）；
+ * 盾破看见即追（IsShieldBroken+HasTarget 转换；破盾时看不见保持破盾，看见即追）；
+ * 离岗超距走回岗位点。
+ * 盾是一次性的（12-22 用户定稿"他的盾是一次性的不会回复"）：只减不回、破了永远保持破，
+ * 本任务无任何重铸/回满逻辑（原 §八"回岗重铸"已删——战斗中弹回守盾态静默回满盾血实锤后用户裁决删除）。
  */
 USTRUCT(Meta = (DisplayName = "守盾警戒 (Arbiter Guard)", Category = "AI|Arbiter"))
 struct CYBERRUIN_API FStateTreeArbiterGuardTask : public FStateTreeAITaskBase

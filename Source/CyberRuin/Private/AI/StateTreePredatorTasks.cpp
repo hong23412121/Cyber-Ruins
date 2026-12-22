@@ -120,13 +120,6 @@ EStateTreeRunStatus FStateTreePredatorFlankTask::Tick(FStateTreeExecutionContext
 		&& !IsPredatorMoveActive(InstanceData.AIController.Get())
 		&& FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), InstanceData.FlankPoint) <= InstanceData.AcceptanceRadius + 60.f)
 	{
-		UE_LOG(LogTemp, Display, TEXT("[掠食者] %s 已绕到目标背后，进背刺判定（距目标 %.0fcm、距绕后点 %.0fcm、绕后点=%s、掠食者=%s、目标朝向 %.0f°）"),
-			*GetNameSafe(EnemyAIC->GetPawn()),
-			FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), Target->GetActorLocation()),
-			FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), InstanceData.FlankPoint),
-			*InstanceData.FlankPoint.ToCompactString(),
-			*EnemyAIC->GetPawn()->GetActorLocation().ToCompactString(),
-			Target->GetActorRotation().Yaw);
 		return EStateTreeRunStatus::Succeeded;
 	}
 

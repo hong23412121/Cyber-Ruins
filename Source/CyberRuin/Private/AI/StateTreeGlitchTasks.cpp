@@ -46,6 +46,7 @@ EStateTreeRunStatus FStateTreeGlitchRoamTask::EnterState(FStateTreeExecutionCont
 	InstanceData.bIdling = true;
 	InstanceData.IdleTimer = FMath::FRandRange(0.f, InstanceData.IdleSecondsMax);
 	InstanceData.ScanDirection = FMath::RandBool() ? 1.f : -1.f;
+	InstanceData.ScanAccumulatedDegrees = 0.f;
 	InstanceData.LastRequestTime = -1.f;
 	return EStateTreeRunStatus::Running;
 }
@@ -62,12 +63,18 @@ EStateTreeRunStatus FStateTreeGlitchRoamTask::Tick(FStateTreeExecutionContext& C
 
 	if (InstanceData.bIdling)
 	{
-		// 发呆：随机方向原地扫描（视野锥跟着扫——"行为更随机"的索敌来源）
+		// 发呆：左右摆动张望（视野锥跟着扫——"行为更随机"的索敌来源）。
+		// 12-17 改：原持续单向旋转观感"原地转圈"诡异——累计角度到摆幅折返，像人转头张望
 		InstanceData.IdleTimer -= DeltaTime;
 		if (InstanceData.ScanDegreesPerSecond > 0.f)
 		{
-			AI->GetPawn()->AddActorWorldRotation(
-				FRotator(0.f, InstanceData.ScanDirection * InstanceData.ScanDegreesPerSecond * DeltaTime, 0.f));
+			const float DeltaYaw = InstanceData.ScanDirection * InstanceData.ScanDegreesPerSecond * DeltaTime;
+			InstanceData.ScanAccumulatedDegrees += DeltaYaw;
+			if (FMath::Abs(InstanceData.ScanAccumulatedDegrees) >= InstanceData.ScanSwingDegrees)
+			{
+				InstanceData.ScanDirection *= -1.f; // 到摆幅边界折返
+			}
+			AI->GetPawn()->AddActorWorldRotation(FRotator(0.f, DeltaYaw, 0.f));
 		}
 		if (InstanceData.IdleTimer <= 0.f)
 		{
@@ -86,6 +93,7 @@ EStateTreeRunStatus FStateTreeGlitchRoamTask::Tick(FStateTreeExecutionContext& C
 		InstanceData.bIdling = true;
 		InstanceData.IdleTimer = FMath::FRandRange(0.f, InstanceData.IdleSecondsMax);
 		InstanceData.ScanDirection = FMath::RandBool() ? 1.f : -1.f;
+		InstanceData.ScanAccumulatedDegrees = 0.f;
 	}
 	return EStateTreeRunStatus::Running;
 }
@@ -110,15 +118,25 @@ EStateTreeRunStatus FStateTreeGlitchMeleeTask::EnterState(FStateTreeExecutionCon
 		return EStateTreeRunStatus::Failed;
 	}
 
-	// 原地出招：停移动、面向目标、播主行动动画（播完 AIC Tick 自动恢复跑动）
+	// 原地出招：停移动、面向目标、播攻击动画（播完 AIC Tick 自动恢复跑动）
 	InstanceData.AIController->StopMovement();
 	InstanceData.AIController->SetFocus(Target);
-	EnemyAIC->PlayPrimaryAction();
+	// 双招随机（12-16 新模型攻/攻2）：副招配置了才参与掷骰——故障体"行为更随机"人设；空则稳定主招
+	const bool bSecondary = EnemyAIC->SecondaryActionAnim && FMath::RandBool();
+	if (bSecondary)
+	{
+		EnemyAIC->PlaySecondaryAction();
+	}
+	else
+	{
+		EnemyAIC->PlayPrimaryAction();
+	}
 	EnemyAIC->LastAttackTime = World->GetTimeSeconds(); // 冷却锚点：AttackReady 条件读
 	InstanceData.bStruck = false;
 	InstanceData.StrikeTimer = InstanceData.StrikeDelay;
-	UE_LOG(LogTemp, Display, TEXT("[故障体] %s 对 %s 出招（命中判定 %.0fcm / %.0fs 后）"),
-		*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), InstanceData.HitRange, InstanceData.StrikeDelay);
+	UE_LOG(LogTemp, Display, TEXT("[故障体] %s 对 %s 出招%s（命中判定 %.0fcm / %.0fs 后）"),
+		*GetNameSafe(EnemyAIC->GetPawn()), *GetNameSafe(Target), bSecondary ? TEXT("·攻2") : TEXT(""),
+		InstanceData.HitRange, InstanceData.StrikeDelay);
 	return EStateTreeRunStatus::Running;
 }
 

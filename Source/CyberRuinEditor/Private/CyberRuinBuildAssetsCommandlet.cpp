@@ -14,6 +14,15 @@
 #include "AI/StateTreeSentinelTasks.h"
 #include "AI/SwarmDrone.h"
 #include "AI/SwarmHive.h"
+#include "AI/CyberRandomEnemyDirector.h"
+#include "BSPOps.h"
+#include "Builders/CubeBuilder.h"
+#include "Components/BrushComponent.h"
+#include "Engine/Brush.h"
+#include "Model.h"
+#include "NavMesh/NavMeshBoundsVolume.h"
+#include "NavMesh/RecastNavMesh.h"
+#include "Player/CyberTestPlayerController.h"
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimTypes.h"
@@ -30,6 +39,14 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshActor.h"
+#include "Engine/World.h"
+#include "Editor.h"
+#include "EngineUtils.h"
+#include "FileHelpers.h"
+#include "NavigationSystem.h"
+#include "GameFramework/GameModeBase.h"
+#include "GameFramework/WorldSettings.h"
 #include "Materials/MaterialInterface.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/Character.h"
@@ -182,8 +199,8 @@ namespace
 		return StateTree;
 	}
 
-	/** 审计官 AOE 判定半径(cm)：蒙太奇生效帧通知与红圈预警 CDO 属性同源（12-13 用户定稿 700→900→1000→1500） */
-	static constexpr float GAuditorAoeRadiusCm = 1500.f;
+	/** 审计官 AOE 判定半径(cm)：蒙太奇生效帧通知与红圈预警 CDO 属性同源（12-13 定稿 1500；12-22 boss 化 ×1.5 → 2250） */
+	static constexpr float GAuditorAoeRadiusCm = 2250.f;
 
 	/** 卡死 → 解卡：各树共用的最高优先解卡转换（Unstick 状态自身也带，挪窝失败原地重试） */
 	void AddStuckTransitions(UStateTreeState& State, UStateTreeState& Unstick)
@@ -360,7 +377,7 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildArbiterStateTree()
 	// ---------- 状态机结构（方案 §11.4 裁决者表） ----------
 	UStateTreeState& Root = EditorData->AddRootState();
 
-	// 状态 1：守盾警戒（站岗面朝目标开火，盾不破永远不追；离岗超距走回）
+	// 状态 1：守盾警戒（站岗面朝目标开火；目标可见但超射程转追杀逼近；离岗超距走回）
 	UStateTreeState& Guard = Root.AddChildState(TEXT("守盾警戒"));
 	Guard.AddTask<FStateTreeArbiterGuardTask>().GetInstanceData().FireDamage = 10;  // 小BOSS远程压制 10/发 @1s（玩家百血百盾基准）
 
@@ -386,10 +403,27 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildArbiterStateTree()
 	AddStuckTransitions(Attack, Unstick);
 	AddStuckTransitions(Unstick, Unstick);
 
-	// 守盾警戒 → 追杀：盾破事件门槛（IsShieldBroken 读 AIC bShieldBroken，Gameplay 破盾时写入）
+	// 守盾警戒 → 追杀：盾破门槛（IsShieldBroken 读 AIC bShieldBroken，Gameplay 破盾时写入）+ 有目标。
+	// 12-22 补 HasTarget：破盾瞬间目标不在视野（玩家超视距狙盾）时，追杀态 EnterState 无目标秒 Failed
+	// → OnStateCompleted 弹回守盾 → 立即重铸 = 15 发白打（12-22 PIE 实锤"破盾→秒回岗重铸"）。
+	// 加 HasTarget 后：看不见就留在守盾态保持破盾，看见即追（破盾惩罚窗口保住）。
 	FStateTreeTransition& BreakTrans = Guard.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Chase);
 	BreakTrans.Priority = EStateTreeTransitionPriority::Medium;
 	BreakTrans.AddConditionWithOuter<FStateTreeIsShieldBrokenCondition>(&Guard);
+	BreakTrans.AddConditionWithOuter<FStateTreeHasTargetCondition>(&Guard);
+
+	// 守盾警戒 → 追杀：目标可见但超出开火射程（12-22 用户实锤"没有追杀，超出射程就丢失了"）——
+	// 够不着就追上去打（追杀态追停 2000 + 追杀开火 2400/2000 同款压制）。
+	// "离家不远"（invert）防 Leash↔逼近死循环：追出 3000 被 Leash 拉回后，走回家附近才允许再追
+	// （12-17 掠食者/故障体同款反模式，否则"追杀↔守盾"乒乓连刷）。
+	FStateTreeTransition& ReachTrans = Guard.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Chase);
+	ReachTrans.Priority = EStateTreeTransitionPriority::Medium;
+	ReachTrans.AddConditionWithOuter<FStateTreeHasTargetCondition>(&Guard);
+	ReachTrans.AddConditionWithOuter<FStateTreeTargetBeyondRangeCondition>(&Guard).GetInstanceData().Range = 2400.f;
+	FStateTreeIsFarFromHomeConditionInstanceData& ReachHomeCond =
+		ReachTrans.AddConditionWithOuter<FStateTreeIsFarFromHomeCondition>(&Guard).GetInstanceData();
+	ReachHomeCond.MaxDistance = 3000.f;
+	ReachHomeCond.bInvert = true;
 
 	// 追杀 → 守盾警戒：目标丢失 / 追出 30m 折返回岗（方案 §11.4：leash 比哨兵翻倍）
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Guard);
@@ -526,6 +560,16 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildGlitchStateTree()
 	// 12-12 用户反馈"见到我就跑"：65% 放行撞上 35% 太频繁，调 85%）
 	FStateTreeTransition& Engage = Roam.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
 	Engage.AddConditionWithOuter<FStateTreeRandomChanceCondition>(&Roam).GetInstanceData().Chance = 0.85f;
+	// 12-17 兜底（掠食者同款）：AIPerception 只在看见/丢失翻转时发事件——15% 吞掉第一次 EnemySeen 后
+	// 持续可见不再有新事件 = 永远漫游不理人（贴脸不打根因）。OnTick+HasTarget：目标还在就追，事件被吞自愈。
+	// 加"离家不远"（invert）条件：Leash 把怪拉回漫游后兜底不得立即拉回追杀——否则 Leash↔兜底死循环
+	//（12-17"进入追杀"连刷实锤）。走回家附近目标还在才再追，与 Leash 语义自洽。
+	FStateTreeTransition& RoamReacquire = Roam.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Chase);
+	RoamReacquire.AddConditionWithOuter<FStateTreeHasTargetCondition>(&Roam);
+	FStateTreeIsFarFromHomeConditionInstanceData& RoamHomeCond =
+		RoamReacquire.AddConditionWithOuter<FStateTreeIsFarFromHomeCondition>(&Roam).GetInstanceData();
+	RoamHomeCond.MaxDistance = 4000.f;
+	RoamHomeCond.bInvert = true;
 
 	// 追击 → 原地待机：目标丢失（含"目标已死"主动清理发的 EnemyLost）——12-12 用户定稿：丢失后原地不再漫游
 	Chase.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemyLost, EStateTreeTransitionType::GotoState, &Idle);
@@ -547,6 +591,14 @@ UStateTree* UCyberRuinBuildAssetsCommandlet::BuildGlitchStateTree()
 	// 原地待机 → 追击：再看见目标（85% 放行，与漫游一致）
 	FStateTreeTransition& ReEngage = Idle.AddTransition(EStateTreeTransitionTrigger::OnEvent, FCyberRuinNativeTags::Get().EnemySeen, EStateTreeTransitionType::GotoState, &Chase);
 	ReEngage.AddConditionWithOuter<FStateTreeRandomChanceCondition>(&Idle).GetInstanceData().Chance = 0.85f;
+	// 12-17 兜底（同漫游）：事件被 15% 吞掉后持续可见不再有新事件——OnTick+HasTarget 自愈；
+	// "离家不远"条件防 Leash↔兜底死循环（同漫游注释）
+	FStateTreeTransition& IdleReacquire = Idle.AddTransition(EStateTreeTransitionTrigger::OnTick, EStateTreeTransitionType::GotoState, &Chase);
+	IdleReacquire.AddConditionWithOuter<FStateTreeHasTargetCondition>(&Idle);
+	FStateTreeIsFarFromHomeConditionInstanceData& IdleHomeCond =
+		IdleReacquire.AddConditionWithOuter<FStateTreeIsFarFromHomeCondition>(&Idle).GetInstanceData();
+	IdleHomeCond.MaxDistance = 4000.f;
+	IdleHomeCond.bInvert = true;
 
 	// 解卡 → 回随机漫游
 	Unstick.AddTransition(EStateTreeTransitionTrigger::OnStateCompleted, EStateTreeTransitionType::GotoState, &Roam);
@@ -792,7 +844,7 @@ UAnimMontage* UCyberRuinBuildAssetsCommandlet::BuildSimpleMontage(const FString&
 	return Montage;
 }
 
-UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetName, UStateTree* InStateTree, bool bDebugAutoBreakShield, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals, UClass* ParentAICClass, const FAuditorMontageSet& Montages, bool bTargetOtherEnemies)
+UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetName, UStateTree* InStateTree, float ShieldHealth, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals, UClass* ParentAICClass, const FAuditorMontageSet& Montages, bool bTargetOtherEnemies)
 {
 	UBlueprint* AICBlueprint = GetOrCreateBlueprint(
 		ParentAICClass ? ParentAICClass : ACyberEnemyAIController::StaticClass(), FString::Printf(TEXT("/Game/XuTang/%s"), *AssetName), *AssetName);
@@ -802,7 +854,7 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetN
 		return nullptr;
 	}
 
-	// 默认值：指定 StateTree 资产 + 战斗底座（血量/受击测试旗）+ 调试自动破盾开关（裁决者测试用）+ 灰盒表现包（步态/动作动画）
+	// 默认值：指定 StateTree 资产 + 战斗底座（血量/护盾/受击测试旗）+ 灰盒表现包（步态/动作动画）
 	if (ACyberEnemyAIController* AICCDO = Cast<ACyberEnemyAIController>(AICBlueprint->GeneratedClass->GetDefaultObject()))
 	{
 		AICCDO->EnemyStateTree = InStateTree;
@@ -817,13 +869,14 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyAIC(const FString& AssetN
 				STComp->SetStateTreeReference(Ref);
 			}
 		}
-		AICCDO->bDebugAutoBreakShield = bDebugAutoBreakShield;
+		AICCDO->ShieldHealthMax = ShieldHealth;
 		AICCDO->Health = Health;
 		AICCDO->bDebugAutoTakeHit = bDebugAutoTakeHit;
 		AICCDO->bTargetOtherEnemies = bTargetOtherEnemies;
 		AICCDO->LocomotionBlendSpace = Visuals.LocomotionBlendSpace;
 		AICCDO->LocomotionPlayRate = Visuals.LocomotionPlayRate;
 		AICCDO->PrimaryActionAnim = Visuals.PrimaryActionAnim;
+		AICCDO->SecondaryActionAnim = Visuals.SecondaryActionAnim;
 		AICCDO->HitReactAnim = Visuals.HitReactAnim;
 		AICCDO->DeathAnim = Visuals.DeathAnim;
 
@@ -1225,6 +1278,209 @@ namespace
 			DumpStateTreeWalk(Root);
 		}
 	}
+
+	/** 测试关卡专用 GameMode（12-16 用户定稿：测试关卡不掉血、不倒计时）。
+	 *  背景：全局 BP_ThirdPersonGameMode 被 main 融合的对局撤离系统接管——
+	 *  PlayerControllerClass=BP_ThirdPersonPlayerController（BeginPlay 建 WBP_Countdown 倒计时 → 归零 OpenLevel 回主菜单），
+	 *  DefaultPawn=BP_Player（徐 R6 生命系统：怪打玩家真掉血 + 死亡表现）。测试关卡全中招：~3 分钟被踢回主菜单 + 玩家会死。
+	 *  定稿：Pawn 换回 BP_ThirdPersonCharacter（不实现 BPI_Damageable，怪打玩家只打日志不掉血，且带玩家自己的武器/瞄准/换弹），
+	 *  PlayerController 用 ACyberTestPlayerController（C++：挂同款 IMC 键位、无倒计时链）。 */
+	UBlueprint* BuildTestGameMode()
+	{
+		UBlueprint* GM = GetOrCreateBlueprint(AGameModeBase::StaticClass(), TEXT("/Game/XuTang/BP_TestGameMode"), TEXT("BP_TestGameMode"));
+		if (!GM)
+		{
+			UE_LOG(LogTemp, Error, TEXT("[TestGameMode] 蓝图创建失败"));
+			return nullptr;
+		}
+		UClass* TestPawnClass = LoadClass<APawn>(nullptr,
+			TEXT("/Game/ThirdPerson/Blueprints/BP_ThirdPersonCharacter.BP_ThirdPersonCharacter_C"));
+		if (!TestPawnClass)
+		{
+			UE_LOG(LogTemp, Error, TEXT("[TestGameMode] BP_ThirdPersonCharacter_C 加载失败"));
+			return nullptr;
+		}
+		if (AGameModeBase* GM_CDO = Cast<AGameModeBase>(GM->GeneratedClass->GetDefaultObject()))
+		{
+			GM_CDO->DefaultPawnClass = TestPawnClass;
+			// PlayerController：C++ 测试 PC（挂 IMC_Default/IMC_MouseLook 键位、无倒计时）——
+			// 项目键位 IMC 挂在 BP_ThirdPersonPlayerController 上而非角色上（12-16 实锤），
+			// 引擎默认 APlayerController 不挂 IMC = 键位全断（用户 PIE 实锤"没法操控人物"）
+			GM_CDO->PlayerControllerClass = ACyberTestPlayerController::StaticClass();
+		}
+		FKismetEditorUtilities::CompileBlueprint(GM);
+		return GM;
+	}
+
+	/** 测试关卡 override GameMode（12-16 用户定稿）：六单怪关 + L_Test_AI 综合关 WorldSettings 指向 BP_TestGameMode。
+	 *  顺手重贴故障体实例（12-16 胶囊半高 330→220 后 Z 必须同步降，否则悬空 110cm——掠食者 b0c37bd 同款教训：
+	 *  实例 Z 依赖胶囊半高，两者必须同步；导航投影法 Z = 导航面 + 新半高，幂等，每次烘焙自动保持贴地） */
+	bool ApplyTestGameModeToMaps(UClass* TestGameModeClass)
+	{
+		if (!TestGameModeClass)
+		{
+			return false;
+		}
+		// 故障体实例重贴参数：与烘焙段 BuildEnemyPawn 胶囊半高一致（220 = 本体 440 一半）
+		constexpr float GlitchCapsuleHalfHeight = 220.f;
+		UClass* GlitchClass = LoadObject<UClass>(nullptr, TEXT("/Game/XuTang/BP_Enemy_Glitch.BP_Enemy_Glitch_C"));
+		const TCHAR* TestMaps[] = {
+			TEXT("/Game/XuTang/L_Test_Sentinel"),
+			TEXT("/Game/XuTang/L_Test_Predator"),
+			TEXT("/Game/XuTang/L_Test_Glitch"),
+			TEXT("/Game/XuTang/L_Test_Auditor"),
+			TEXT("/Game/XuTang/L_Test_Arbiter"),
+			TEXT("/Game/XuTang/L_Test_SwarmHive"),
+			TEXT("/Game/XuTang/L_Test_AI"),
+		};
+		for (const TCHAR* MapPackage : TestMaps)
+		{
+			// commandlet 无 UI：bShowProgress=false
+			if (!FEditorFileUtils::LoadMap(MapPackage, /*bLoadAsTemplate=*/false, /*bShowProgress=*/false))
+			{
+				UE_LOG(LogTemp, Error, TEXT("[TestGameMode] 关卡加载失败：%s"), MapPackage);
+				return false;
+			}
+			UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+			AWorldSettings* Settings = World ? World->GetWorldSettings() : nullptr;
+			if (!Settings)
+			{
+				UE_LOG(LogTemp, Error, TEXT("[TestGameMode] %s 无 WorldSettings"), MapPackage);
+				return false;
+			}
+			Settings->DefaultGameMode = TestGameModeClass;
+			World->MarkPackageDirty();
+
+			// 故障体实例重贴（L_Test_Glitch 内嵌实例 + L_Test_AI ExternalActor 实例，其他关遍历为空零开销）
+			if (World && GlitchClass)
+			{
+				if (UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World))
+				{
+					for (TActorIterator<AActor> It(World, GlitchClass); It; ++It)
+					{
+						AActor* GlitchActor = *It;
+						FNavLocation Projected;
+						if (NavSys->ProjectPointToNavigation(GlitchActor->GetActorLocation(), Projected, FVector(500.f, 500.f, 500.f)))
+						{
+							const FVector OldLoc = GlitchActor->GetActorLocation();
+							const float NewZ = Projected.Location.Z + GlitchCapsuleHalfHeight;
+							if (!FMath::IsNearlyEqual(OldLoc.Z, NewZ, 1.f))
+							{
+								GlitchActor->SetActorLocation(FVector(OldLoc.X, OldLoc.Y, NewZ));
+								GlitchActor->MarkPackageDirty();
+								UE_LOG(LogTemp, Display, TEXT("[TestGameMode] %s 故障体实例重贴 Z %.0f → %.0f（导航面 %.0f + 半高 %.0f）"),
+									MapPackage, OldLoc.Z, NewZ, Projected.Location.Z, GlitchCapsuleHalfHeight);
+							}
+						}
+					}
+				}
+			}
+
+			const FString MapFilename = FPackageName::LongPackageNameToFilename(MapPackage, FPackageName::GetMapPackageExtension());
+			const bool bSaved = FEditorFileUtils::SaveMap(World, MapFilename);
+			UE_LOG(LogTemp, Display, TEXT("[TestGameMode] %s → BP_TestGameMode %s"),
+				MapPackage, bSaved ? TEXT("已保存") : TEXT("保存失败！"));
+			if (!bSaved)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** WhiteBox_Level_XuTang 布防（12-16 用户定稿随机刷怪）：铺导航范围 + 摆随机刷怪导演 + 构建导航。
+	 *  幂等：已有 NavMeshBoundsVolume / Director 不重摆；导航每次重建（tiles 与几何保持一致）。
+	 *  关卡原本无导航（只有 AbstractNavData 占位）——怪物寻路/随机出生点校验都依赖导航，硬前置在此铺。 */
+	bool SetupWhiteBoxLevel()
+	{
+		const TCHAR* MapPackage = TEXT("/Game/XuTang/WhiteBoxScene/WhiteBox_Level_XuTang");
+		if (!FEditorFileUtils::LoadMap(MapPackage, /*bLoadAsTemplate=*/false, /*bShowProgress=*/false))
+		{
+			UE_LOG(LogTemp, Error, TEXT("[WhiteBox] 关卡加载失败：%s"), MapPackage);
+			return false;
+		}
+		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		if (!World)
+		{
+			UE_LOG(LogTemp, Error, TEXT("[WhiteBox] 无编辑世界"));
+			return false;
+		}
+
+		// 1) 导航范围：三层几何并集（探查实锤 X[-92490,63386] Y[-82597,63313] Z[-25000,35000]）
+		bool bHasNavVolume = false;
+		for (TActorIterator<ANavMeshBoundsVolume> It(World); It; ++It)
+		{
+			bHasNavVolume = true;
+			break;
+		}
+		if (!bHasNavVolume)
+		{
+			const FVector Center(-14552.f, -9642.f, 5000.f);
+			ANavMeshBoundsVolume* Volume = World->SpawnActor<ANavMeshBoundsVolume>(Center, FRotator::ZeroRotator);
+			if (Volume)
+			{
+				// 程序化建 brush（照 UActorFactory::CreateBrushForVolumeActor 先例——编辑器放置流程的代码版）：
+				// CubeBuilder 全尺寸 = 三层几何并集 X[-92490,63386] Y[-82597,63313] Z[-25000,35000]（探查实锤）
+				UCubeBuilder* Builder = NewObject<UCubeBuilder>();
+				Builder->X = 155876.f;
+				Builder->Y = 145910.f;
+				Builder->Z = 60000.f;
+				Builder->Hollow = 0;
+				Volume->PreEditChange(nullptr);
+				const EObjectFlags ObjectFlags = Volume->GetFlags() & (RF_Transient | RF_Transactional);
+				Volume->PolyFlags = 0;
+				Volume->Brush = NewObject<UModel>(Volume, NAME_None, ObjectFlags);
+				Volume->Brush->Initialize(nullptr, true);
+				Volume->Brush->Polys = NewObject<UPolys>(Volume->Brush, NAME_None, ObjectFlags);
+				Volume->GetBrushComponent()->Brush = Volume->Brush;
+				Volume->BrushBuilder = DuplicateObject<UBrushBuilder>(Builder, Volume);
+				Builder->Build(World, Volume);
+				FBSPOps::csgPrepMovingBrush(Volume);
+				UE_LOG(LogTemp, Display, TEXT("[WhiteBox] NavMeshBoundsVolume 已铺（中心 %s 尺寸 %.0f×%.0f×%.0f）"),
+					*Center.ToCompactString(), Builder->X, Builder->Y, Builder->Z);
+			}
+		}
+
+		// 2) 随机刷怪导演：每次烘焙删旧重摆——配置唯一来源在 C++ 构造里，重摆刷新 CDO 默认值，
+		// 防旧实例把历史值钉在关卡序列化里（改布局只改 Director 代码 + 重烘焙）
+		{
+			TArray<AActor*> OldDirectors;
+			for (TActorIterator<AActor> It(World, ACyberRandomEnemyDirector::StaticClass()); It; ++It)
+			{
+				OldDirectors.Add(*It);
+			}
+			for (AActor* Old : OldDirectors)
+			{
+				World->DestroyActor(Old, false);
+			}
+			ACyberRandomEnemyDirector* Director =
+				World->SpawnActor<ACyberRandomEnemyDirector>(FVector::ZeroVector, FRotator::ZeroRotator);
+			if (Director)
+			{
+				UE_LOG(LogTemp, Display, TEXT("[WhiteBox] 随机刷怪导演已重摆（顶层 %d~%d / 二层 %d~%d / 底层审计官居中）"),
+					Director->TopMinCount, Director->TopMaxCount, Director->MidMinCount, Director->MidMaxCount);
+			}
+		}
+
+		// 3) 构建导航（同步；Recast 在有几何处生成 tiles，空区不生成）
+		if (UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World))
+		{
+			// World Partition 关卡异步加载时导航被 AsyncLoadLock 锁住（等资产编译事件由 ticker 解锁——
+			// commandlet 无 ticker 永等不到，12-16 实锤"NOT building because locked flags 0x20"）：
+			// 手动解锁（NoRebuild 动作）再同步 Build
+			NavSys->RemoveNavigationBuildLock(ENavigationBuildLock::AsyncLoadLock,
+				UNavigationSystemV1::ELockRemovalRebuildAction::NoRebuild);
+			const double BuildStart = FPlatformTime::Seconds();
+			NavSys->Build();
+			UE_LOG(LogTemp, Display, TEXT("[WhiteBox] 导航构建完成（%.1fs）"), FPlatformTime::Seconds() - BuildStart);
+		}
+
+		// 4) 保存
+		const FString MapFilename = FPackageName::LongPackageNameToFilename(MapPackage, FPackageName::GetMapPackageExtension());
+		const bool bSaved = FEditorFileUtils::SaveMap(World, MapFilename);
+		UE_LOG(LogTemp, Display, TEXT("[WhiteBox] %s %s"), MapPackage, bSaved ? TEXT("布防已保存") : TEXT("保存失败！"));
+		return bSaved;
+	}
 }
 
 int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
@@ -1263,6 +1519,7 @@ int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/predator/predator_walk"));
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/arbiter/arbiter_move"));
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/glitch/glitch_walk"));
+	DumpMeshSize(TEXT("/Game/Chen/Monsters/glitch_new/glitch_12_7_mesh"));
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/swarm/swarm_move"));
 	DumpMeshSize(TEXT("/Game/Hong/Auditor/Catwalk_Idle_02"));
 
@@ -1273,6 +1530,7 @@ int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
 			TEXT("/Game/Chen/Monsters/predator/BP_Predator.BP_Predator"),
 			TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter.BP_Arbiter"),
 			TEXT("/Game/Chen/Monsters/glitch/BP_Glitch.BP_Glitch"),
+			TEXT("/Game/Chen/Monsters/glitch_new/BP_Glitch.BP_Glitch"),
 		};
 		for (const TCHAR* BPPath : SourceBPPaths)
 		{
@@ -1344,6 +1602,110 @@ int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
 		}
 	}
 
+	// WhiteBox_Level_XuTang 结构探查（12-16 随机刷怪可行性评估）：
+	// 加载关卡 dump 全 Actor 类名分布 + StaticMeshActor/BlockingVolume 的 Z 直方图（层结构判断）
+	if (FEditorFileUtils::LoadMap(TEXT("/Game/XuTang/WhiteBoxScene/WhiteBox_Level_XuTang"), /*bLoadAsTemplate=*/false, /*bShowProgress=*/false))
+	{
+		UWorld* WhiteBoxWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		if (WhiteBoxWorld)
+		{
+			TMap<FString, int32> ClassCounts;
+			TMap<FString, TMap<int32, int32>> ClassZBuckets;
+			FBox MapBounds(ForceInit);
+			for (TActorIterator<AActor> It(WhiteBoxWorld); It; ++It)
+			{
+				AActor* Actor = *It;
+				const FString ClassName = Actor->GetClass()->GetName();
+				++ClassCounts.FindOrAdd(ClassName);
+				ClassZBuckets.FindOrAdd(ClassName).FindOrAdd(FMath::FloorToInt(Actor->GetActorLocation().Z / 500.f)) += 1;
+				MapBounds += Actor->GetComponentsBoundingBox();
+			}
+			UE_LOG(LogTemp, Display, TEXT("[Probe] ===== WhiteBox_Level_XuTang 结构 ====="));
+			UE_LOG(LogTemp, Display, TEXT("[Probe] 全图包围盒 %s"), *MapBounds.ToString());
+			for (const TPair<FString, int32>& Pair : ClassCounts)
+			{
+				UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox Actor %s ×%d"), *Pair.Key, Pair.Value);
+			}
+			// 层结构：几何体（StaticMeshActor/BlockingVolume）的 Z 分布直方图（500cm 分桶）
+			// 12-16 修正：区间标签用 Key×500 实算（原 %d00 格式把 500cm 桶打成 100cm 标签，读数缩小 5 倍——
+			// 顶层 6270 被误读成 1200，用户实锤纠正）
+			for (const TPair<FString, TMap<int32, int32>>& Pair : ClassZBuckets)
+			{
+				if (Pair.Key != TEXT("StaticMeshActor") && Pair.Key != TEXT("BlockingVolume"))
+				{
+					continue;
+				}
+				for (const TPair<int32, int32>& Bucket : Pair.Value)
+				{
+					UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox %s Z[%d, %d) ×%d"),
+						*Pair.Key, Bucket.Key * 500, (Bucket.Key + 1) * 500, Bucket.Value);
+				}
+			}
+			// 三层 XY 包围盒（12-16 随机刷怪：采样范围 + 底层审计官中心）——只统计各层地板主体桶
+			{
+				FBox TopXY(ForceInit), MidXY(ForceInit), BottomXY(ForceInit);
+				for (TActorIterator<AStaticMeshActor> It(WhiteBoxWorld); It; ++It)
+				{
+					AStaticMeshActor* Geo = *It;
+					const float Z = Geo->GetActorLocation().Z;
+					if (Z >= 5500.f) { TopXY += Geo->GetComponentsBoundingBox(); }
+					else if (Z <= -3500.f && Z >= -4500.f) { MidXY += Geo->GetComponentsBoundingBox(); }
+					else if (Z <= -20000.f) { BottomXY += Geo->GetComponentsBoundingBox(); }
+				}
+				UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox 顶层XY %s"), TopXY.IsValid ? *TopXY.ToString() : TEXT("<无>"));
+				UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox 二层XY %s"), MidXY.IsValid ? *MidXY.ToString() : TEXT("<无>"));
+				UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox 底层XY %s（中心 %s）"), BottomXY.IsValid ? *BottomXY.ToString() : TEXT("<无>"),
+					BottomXY.IsValid ? *FVector((BottomXY.Min.X + BottomXY.Max.X) * 0.5, (BottomXY.Min.Y + BottomXY.Max.Y) * 0.5, 0.f).ToCompactString() : TEXT("<无>"));
+			}
+
+			// PlayerStart 位置（玩家出生层）+ 导航覆盖确认
+			for (TActorIterator<AActor> It(WhiteBoxWorld); It; ++It)
+			{
+				if (It->GetClass()->GetName() == TEXT("PlayerStart"))
+				{
+					UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox PlayerStart 位置 %s"), *It->GetActorLocation().ToCompactString());
+				}
+			}
+			// 战利品容器/物品位置（12-16 裁决者守宝箱设计：层分布 + 具体点位）
+			for (TActorIterator<AActor> It(WhiteBoxWorld); It; ++It)
+			{
+				const FString ActorClassName = It->GetClass()->GetName();
+				if (ActorClassName.Contains(TEXT("Loot")))
+				{
+					UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox %s「%s」位置 %s"),
+						*ActorClassName, *It->GetActorLabel(), *It->GetActorLocation().ToCompactString());
+				}
+			}
+			const bool bHasNavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(WhiteBoxWorld) != nullptr;
+			UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox 导航系统 %s（NavMeshBoundsVolume 见上方 Actor 分布）"),
+				bHasNavSys ? TEXT("存在") : TEXT("不存在"));
+			// RecastNavMesh agent 配置 dump（12-16 布防：agent 需与怪胶囊匹配——测试关 L_Test_AI 是基准）
+			for (TActorIterator<ARecastNavMesh> It(WhiteBoxWorld); It; ++It)
+			{
+				UE_LOG(LogTemp, Display, TEXT("[Probe] WhiteBox RecastNavMesh「%s」AgentRadius %.0f AgentHeight %.0f"),
+					*It->GetName(), It->GetConfig().AgentRadius, It->GetConfig().AgentHeight);
+			}
+		}
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[Probe] WhiteBox_Level_XuTang 加载失败"));
+	}
+
+	// L_Test_AI RecastNavMesh 基准配置（12-16 WhiteBox 布防 agent 对照——怪在那寻路正常）
+	if (FEditorFileUtils::LoadMap(TEXT("/Game/XuTang/L_Test_AI"), /*bLoadAsTemplate=*/false, /*bShowProgress=*/false))
+	{
+		UWorld* TestWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		if (TestWorld)
+		{
+			for (TActorIterator<ARecastNavMesh> It(TestWorld); It; ++It)
+			{
+				UE_LOG(LogTemp, Display, TEXT("[Probe] L_Test_AI RecastNavMesh「%s」AgentRadius %.0f AgentHeight %.0f"),
+					*It->GetName(), It->GetConfig().AgentRadius, It->GetConfig().AgentHeight);
+			}
+		}
+	}
+
 	UE_LOG(LogTemp, Display, TEXT("[Probe] ===== 依赖探查完成 ====="));
 	return 0;
 }
@@ -1377,7 +1739,7 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	SentinelVisuals.LocomotionBlendSpace = PatrolBS;
 	SentinelVisuals.PrimaryActionAnim = SentryStrike;
 	// 哨兵默认开受击测试旗：PIE 走近它 250cm 即自动挨刀，无玩家侧攻击代码也能验收 受击→死亡→留尸→销毁 全链路（玩家侧就绪后关）
-	UBlueprint* SentinelAIC = BuildEnemyAIC(TEXT("BP_AIC_Sentinel"), SentinelTree, false, 80.f, true, SentinelVisuals);
+	UBlueprint* SentinelAIC = BuildEnemyAIC(TEXT("BP_AIC_Sentinel"), SentinelTree, 0.f, 80.f, true, SentinelVisuals);
 	if (!SentinelAIC || !SaveAsset(SentinelAIC))
 	{
 		return 1;
@@ -1408,7 +1770,15 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	PredatorVisuals.LocomotionBlendSpace = ProwlBS;
 	PredatorVisuals.LocomotionPlayRate = 0.9f;
 	PredatorVisuals.PrimaryActionAnim = PredatorSwipe;
-	UBlueprint* PredatorAIC = BuildEnemyAIC(TEXT("BP_AIC_Predator"), PredatorTree, false, 50.f, false, PredatorVisuals);
+	UBlueprint* PredatorAIC = BuildEnemyAIC(TEXT("BP_AIC_Predator"), PredatorTree, 0.f, 50.f, false, PredatorVisuals);
+	// 掠食者 relentless 追杀（12-22 用户定稿"只受感知位置影响，不受视觉遮挡影响"）：
+	// 锁定后无视遮挡不丢目标，距家超 20000 才放弃——烘进 BP_AIC_Predator CDO
+	if (ACyberEnemyAIController* PredatorCDO = PredatorAIC
+		? Cast<ACyberEnemyAIController>(PredatorAIC->GeneratedClass->GetDefaultObject()) : nullptr)
+	{
+		PredatorCDO->bRelentlessPursuit = true;
+		PredatorCDO->RelentlessLeashDistance = 20000.f;
+	}
 	if (!PredatorAIC || !SaveAsset(PredatorAIC))
 	{
 		return 1;
@@ -1443,7 +1813,8 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	ArbiterVisuals.LocomotionPlayRate = 0.8f;
 	ArbiterVisuals.PrimaryActionAnim = ArbiterFire;
 	ArbiterVisuals.DeathAnim = ArbiterDeath;
-	UBlueprint* ArbiterAIC = BuildEnemyAIC(TEXT("BP_AIC_Arbiter"), ArbiterTree, true, 150.f, false, ArbiterVisuals);
+	// 护盾 300（12-22 用户定稿：玩家单发 20 × 15 发破盾转追杀；盾在 = 伤害由盾吸收不进 150 血）
+	UBlueprint* ArbiterAIC = BuildEnemyAIC(TEXT("BP_AIC_Arbiter"), ArbiterTree, 300.f, 150.f, false, ArbiterVisuals);
 	if (!ArbiterAIC || !SaveAsset(ArbiterAIC))
 	{
 		return 1;
@@ -1480,8 +1851,11 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	};
 	// 12-13 修：命中距离抬到 ≥ 选型距离（原 220/240/320/260 是 1x 旧值——x2 计划只调了选型没调命中，
 	// boss 停在 400 外四招全够不着 = "出招永远落空"）。不变式：追停 400 ≤ 选型 ≤ 命中
-	UAnimMontage* PunchMontage = BuildAttackMontage(TEXT("AM_Auditor_Punch"), PunchAnim, NotifyAt(PunchAnim, 0.4f), 480.f, 20, false, 0.f, false, AuditorSkeleton);
-	UAnimMontage* BackhandMontage = BuildAttackMontage(TEXT("AM_Auditor_Backhand"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 520.f, 20, false, 0.f, false, AuditorSkeleton);
+	// 12-22 用户定稿（二调）：生效帧放回视觉接触帧（拳 40%=0.8s / 反手 45%≈1.43s），播速侧拳/反手
+	// 提速 2.5x 让伤害与画面同步（原 0.3s 绝对生效帧在 1.4x 下伤害比动画接触早 0.36s——脱节实锤）；
+	// 判定范围 ×1.5（拳 480→720 / 反手 520→780，"总是嫌远够不到"）；AOE/勾取不动
+	UAnimMontage* PunchMontage = BuildAttackMontage(TEXT("AM_Auditor_Punch"), PunchAnim, 0.8f, 720.f, 20, false, 0.f, false, AuditorSkeleton);
+	UAnimMontage* BackhandMontage = BuildAttackMontage(TEXT("AM_Auditor_Backhand"), BackhandAnim, 1.43f, 780.f, 20, false, 0.f, false, AuditorSkeleton);
 	UAnimMontage* AoeMontage = BuildAttackMontage(TEXT("AM_Auditor_AOE"), AoeAnim, NotifyAt(AoeAnim, 0.55f), 0.f, 25, true, GAuditorAoeRadiusCm, false, AuditorSkeleton);
 	UAnimMontage* GrabMontage = BuildAttackMontage(TEXT("AM_Auditor_Grab"), BackhandAnim, NotifyAt(BackhandAnim, 0.45f), 560.f, 10, false, 0.f, true, AuditorSkeleton);
 	if (!PunchMontage || !BackhandMontage || !AoeMontage || !GrabMontage
@@ -1513,14 +1887,13 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	AuditorMontages.Grab = GrabMontage;
 
 	// 审计官专属 AIC（ACyberAuditorAIController：力场/回舱/勾取臂/贿赂/240s 狂暴/死亡掉落钩子）
-	UBlueprint* AuditorAIC = BuildEnemyAIC(TEXT("BP_AIC_Auditor"), AuditorTree, false, 350.f, false, AuditorVisuals, ACyberAuditorAIController::StaticClass(), AuditorMontages);
+	UBlueprint* AuditorAIC = BuildEnemyAIC(TEXT("BP_AIC_Auditor"), AuditorTree, 0.f, 350.f, false, AuditorVisuals, ACyberAuditorAIController::StaticClass(), AuditorMontages);
 	if (!AuditorAIC || !SaveAsset(AuditorAIC))
 	{
 		return 1;
 	}
-	// 12-13 用户定稿：审计官体型再翻倍 7.5→15（大 boss 观感，只缩 Mesh 不缩胶囊）
-	// 12-13 实例归一定稿：mesh 7.5 不变，实例 0.5→1 = 体型翻倍（原有效 3.75 → 7.5）；
-	// 胶囊统一哨兵有效尺寸 127.5/330（原实例 0.5 时有效半径才 17，大 boss 碰撞体最小）
+	// 12-13 实例归一定稿：mesh 7.5、实例 1（有效 7.5）；胶囊统一 127.5/330（大 boss 碰撞体最小）
+	// 12-22 用户定稿：建模 ×1.5（11.25）实测观感过大，**回退原大小 7.5**；胶囊照旧
 	UBlueprint* AuditorPawn = BuildEnemyPawn(AuditorAIC, TEXT("BP_Enemy_Auditor"), 1200.f, false, TEXT("Auditor"), FColor(220, 0, 255), 7.5f, nullptr, AuditorMesh, AuditorAnimClass, TEXT(""), false, 127.5f, 330.f);
 	if (!AuditorPawn || !SaveAsset(AuditorPawn))
 	{
@@ -1533,11 +1906,19 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	{
 		return 1;
 	}
-	// 正式表现：glitch_walk 模型 + 步态（播放 0.75 减速显抽搐感）+ glitch_attack 乱拳 + glitch_death 死亡
-	USkeletalMesh* GlitchMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/glitch/glitch_walk"));
-	UAnimSequence* GlitchWalk = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch/glitch_walk_Anim"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
-	UAnimSequence* GlitchAttack = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch/glitch_attack"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
-	UAnimSequence* GlitchDeath = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch/glitch_death"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	// 正式表现（12-16 换陈 glitch_new 重制模型：220cm 新骨架，尺寸/原点/朝向与旧款一致——探查实锤，
+	// scale 2.0 / 胶囊 127.5/330 原样保留）：走/攻/攻2/死亡四动画 + 步态 0.75 减速显抽搐感
+	USkeletalMesh* GlitchMesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Chen/Monsters/glitch_new/glitch_12_7_mesh"));
+	UAnimSequence* GlitchWalk = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch_new/glitch_12_7_AM_Walk"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	UAnimSequence* GlitchAttack = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch_new/glitch_12_7_AM_Attack"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	UAnimSequence* GlitchAttack2 = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch_new/glitch_12_7_AM_Attack1"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	UAnimSequence* GlitchDeath = LoadAnimForSkeleton(TEXT("/Game/Chen/Monsters/glitch_new/glitch_12_7_AM_Death"), GlitchMesh ? GlitchMesh->GetSkeleton() : nullptr);
+	// 新动画时长（打击点校准参考：乱拳 StrikeDelay 0.35s 是否对上攻/攻2 的命中帧）
+	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] 故障体新动画时长：走 %.2fs 攻 %.2fs 攻2 %.2fs 死 %.2fs"),
+		GlitchWalk ? GlitchWalk->GetPlayLength() : -1.f,
+		GlitchAttack ? GlitchAttack->GetPlayLength() : -1.f,
+		GlitchAttack2 ? GlitchAttack2->GetPlayLength() : -1.f,
+		GlitchDeath ? GlitchDeath->GetPlayLength() : -1.f);
 	UBlendSpace1D* StaggerBS = BuildSingleAnimBlendSpace(TEXT("BS_Glitch_Stagger"), GlitchWalk, 500.f);
 	if (!StaggerBS || !SaveAsset(StaggerBS))
 	{
@@ -1547,15 +1928,19 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 	GlitchVisuals.LocomotionBlendSpace = StaggerBS;
 	GlitchVisuals.LocomotionPlayRate = 0.75f;
 	GlitchVisuals.PrimaryActionAnim = GlitchAttack;
+	GlitchVisuals.SecondaryActionAnim = GlitchAttack2;  // 攻2：乱拳任务双招随机（12-16）
 	GlitchVisuals.DeathAnim = GlitchDeath;
 	// 血量 60 / 乱拳 15（2026-12-02 用户确认定稿，v2.4 表）
-	UBlueprint* GlitchAIC = BuildEnemyAIC(TEXT("BP_AIC_Glitch"), GlitchTree, false, 60.f, false, GlitchVisuals, nullptr, FAuditorMontageSet(), true);
+	UBlueprint* GlitchAIC = BuildEnemyAIC(TEXT("BP_AIC_Glitch"), GlitchTree, 0.f, 60.f, false, GlitchVisuals, nullptr, FAuditorMontageSet(), true);
 	if (!GlitchAIC || !SaveAsset(GlitchAIC))
 	{
 		return 1;
 	}
-	// 12-13 实例归一定稿：体型烘进 BP（mesh 2.0 = 原 1.0×实例 2.0），胶囊统一哨兵有效尺寸 127.5/330
-	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 1200.f, false, TEXT("Glitch"), FColor(0, 255, 255), 2.0f, StaggerBS, GlitchMesh, nullptr, TEXT("/Game/Chen/Monsters/glitch/BP_Glitch"), false, 127.5f, 330.f);
+	// 12-13 实例归一定稿：体型烘进 BP（mesh 2.0 = 原 1.0×实例 2.0）
+	// 12-16 胶囊半高 330→220（用户 PIE 实锤"只有半人高"）：本体 220cm×2.0=440，原胶囊总高 660 上半截 220cm
+	// 全是空气（命中体积虚高、感知视线悬空）——掠食者同款处理，220 = 本体高一半，胶囊顶贴身体顶
+	// 12-16 源 BP 换 glitch_new/BP_Glitch（朝向 0° 与旧款一致，探查实锤）
+	UBlueprint* GlitchPawn = BuildEnemyPawn(GlitchAIC, TEXT("BP_Enemy_Glitch"), 1200.f, false, TEXT("Glitch"), FColor(0, 255, 255), 2.0f, StaggerBS, GlitchMesh, nullptr, TEXT("/Game/Chen/Monsters/glitch_new/BP_Glitch"), false, 127.5f, 220.f);
 	if (!GlitchPawn || !SaveAsset(GlitchPawn))
 	{
 		return 1;
@@ -1573,6 +1958,23 @@ int32 UCyberRuinBuildAssetsCommandlet::Main(const FString& Params)
 		return 1;
 	}
 
-	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] 完成：/Game/XuTang/ 下哨兵/掠食者/裁决者/审计官/故障体三件套 + 审计官攻击蒙太奇 ×4 + BP_Drone + BP_SwarmHive"));
+	// ---------- 测试关卡 GameMode override（12-16 用户定稿：测试关卡不掉血、不倒计时） ----------
+	UBlueprint* TestGameModeBP = BuildTestGameMode();
+	if (!TestGameModeBP || !SaveAsset(TestGameModeBP))
+	{
+		return 1;
+	}
+	if (!ApplyTestGameModeToMaps(TestGameModeBP->GeneratedClass.Get()))
+	{
+		return 1;
+	}
+
+	// ---------- WhiteBox_Level_XuTang 布防（12-16 用户定稿随机刷怪：导航+导演） ----------
+	if (!SetupWhiteBoxLevel())
+	{
+		return 1;
+	}
+
+	UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] 完成：/Game/XuTang/ 下哨兵/掠食者/裁决者/审计官/故障体三件套 + 审计官攻击蒙太奇 ×4 + BP_Drone + BP_SwarmHive + BP_TestGameMode（七测试关 override）"));
 	return 0;
 }

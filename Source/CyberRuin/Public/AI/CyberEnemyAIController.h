@@ -54,17 +54,30 @@ public:
 	UPROPERTY(BlueprintReadOnly, Category = "AI")
 	bool bCanSeeTarget = false;
 
-	/** 裁决者护盾是否已破（Gameplay 层破盾时写 true；守盾警戒状态据此放行追杀转换） */
+	/** 裁决者护盾是否已破（盾血耗尽时写 true；守盾警戒→追杀转换门槛读它。一次性盾：破了永远保持破，无重铸） */
 	UPROPERTY(BlueprintReadWrite, Category = "AI")
 	bool bShieldBroken = false;
+
+	/** 护盾血量上限（0 = 无盾；裁决者烘焙 300 = 玩家单发 20 × 15 发破盾）。盾在 = 伤害由盾吸收不进血量，破盾后走 Health */
+	UPROPERTY(EditAnywhere, Category = "AI|战斗")
+	float ShieldHealthMax = 0.f;
+
+	/** 当前护盾血量（OnPossess 初始化满盾；一次性盾只减不回——12-22 用户定稿删除重铸） */
+	UPROPERTY(BlueprintReadOnly, Category = "AI|战斗")
+	float ShieldHealth = 0.f;
 
 	/** 敌我不分（故障体专用）：感知把其他活怪也当目标——普通怪保持只认玩家（方案 §11 集成约束的故障体例外） */
 	UPROPERTY(EditAnywhere, Category = "AI")
 	bool bTargetOtherEnemies = false;
 
-	/** 测试用：守盾警戒时玩家持续贴近开火将自动破盾（真破盾事件由 Gameplay 层接手后置 false） */
-	UPROPERTY(EditAnywhere, Category = "AI|Debug")
-	bool bDebugAutoBreakShield = false;
+	/** 无视遮挡锁定（掠食者专用，12-22 用户定稿"只受感知位置影响，不受视觉遮挡影响"）：
+	 * 目标丢失翻转时不清目标不发 EnemyLost——追击穿墙跟活体位置；放弃条件只剩 Tick 的距家超 RelentlessLeashDistance */
+	UPROPERTY(EditAnywhere, Category = "AI")
+	bool bRelentlessPursuit = false;
+
+	/** relentless 追击距离(cm)：距家超此值放弃锁定（清目标+发 EnemyLost 回待机）；掠食者烘 20000（12-22 用户定稿） */
+	UPROPERTY(EditAnywhere, Category = "AI|战斗")
+	float RelentlessLeashDistance = 20000.f;
 
 	/** 血量（资产按怪烘焙，玩家基准 100 血+100 盾：普通哨兵80/掠食者50，小BOSS裁决者150，终局大BOSS审计官350；正式 Gameplay 血量接入后迁移对接） */
 	UPROPERTY(EditAnywhere, Category = "AI|战斗")
@@ -98,6 +111,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "表现")
 	void PlayPrimaryAction();
 
+	/** 灰盒表现：副行动动画一次性播放（12-16 故障体新模型攻2，乱拳任务双招随机），播完自动恢复跑动混合 */
+	UFUNCTION(BlueprintCallable, Category = "表现")
+	void PlaySecondaryAction();
+
 	/** 灰盒表现：受击表现（裁决者护盾被破等），播完自动恢复跑动混合 */
 	UFUNCTION(BlueprintCallable, Category = "表现")
 	void PlayHitReact();
@@ -127,6 +144,10 @@ public:
 	/** 主行动动画（掠食者背刺 / 裁决者开火；审计官 ABP 模式下为蒙太奇），由 PlayPrimaryAction 播 */
 	UPROPERTY(EditAnywhere, Category = "表现")
 	TObjectPtr<UAnimationAsset> PrimaryActionAnim;
+
+	/** 副行动动画（12-16 故障体攻2；空 = 无副招，PlaySecondaryAction 空播自动跳过），由 PlaySecondaryAction 播 */
+	UPROPERTY(EditAnywhere, Category = "表现")
+	TObjectPtr<UAnimationAsset> SecondaryActionAnim;
 
 	/** 受击动画（破盾等；审计官 ABP 模式下为蒙太奇），由 PlayHitReact 播 */
 	UPROPERTY(EditAnywhere, Category = "表现")

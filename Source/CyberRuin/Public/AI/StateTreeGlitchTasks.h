@@ -31,6 +31,11 @@ struct CYBERRUIN_API FStateTreeGlitchRoamTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float ScanDegreesPerSecond = 45.f;
 
+	/** 发呆扫描摆幅(度)：左右张望各转此角度后折返（12-17 改：原持续单向旋转观感"转圈"诡异，
+	 * 摆动折返像人转头张望） */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	float ScanSwingDegrees = 60.f;
+
 	/** 运行期：是否在发呆 */
 	UPROPERTY(Transient)
 	bool bIdling = false;
@@ -39,9 +44,13 @@ struct CYBERRUIN_API FStateTreeGlitchRoamTaskInstanceData
 	UPROPERTY(Transient)
 	float IdleTimer = 0.f;
 
-	/** 运行期：扫描方向（+1/-1 随机） */
+	/** 运行期：扫描方向（+1/-1 随机，到摆幅边界折返） */
 	UPROPERTY(Transient)
 	float ScanDirection = 1.f;
+
+	/** 运行期：本次发呆累计扫描角度（折返判定用） */
+	UPROPERTY(Transient)
+	float ScanAccumulatedDegrees = 0.f;
 
 	/** 运行期：上次发 MoveTo 的时刻（坏点重选节流） */
 	UPROPERTY(Transient)

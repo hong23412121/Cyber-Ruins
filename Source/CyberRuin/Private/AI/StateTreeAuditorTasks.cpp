@@ -66,7 +66,10 @@ EStateTreeRunStatus FStateTreeAuditorAttackTask::EnterState(FStateTreeExecutionC
 	// 全类型未就绪：Failed 兜回追击（贴身等下一拍）。
 	// 12-13 修：失败也写通用冷却锚点——否则 AttackReady 恒就绪，追击↔攻击每帧乒乓
 	//（日志实锤：连续 40 帧每帧一条"进入追杀"），每帧重发寻路还会把 AntiStuck 喂成假卡死 → 解卡自循环脑死亡
-	AuditorAIC->LastAttackTime = Now;
+	// 12-22 修：失败锁从满 1.8s 缩到 0.4s——原写 Now 时穿过 900 门槛（AOE 在 CD、近战不够远）选型失败后，
+	// 贴脸要罚站等满 1.8s 才能出拳（用户实锤"贴身先停一下再近战"）；回填 1.4s 只锁 0.4s，防乒乓保留、罚站消失。
+	// 注意：1.4 = 追击→攻击转换 AttackReady 冷却 1.8s - 失败锁 0.4s，改转换冷却时同步改这里
+	AuditorAIC->LastAttackTime = Now - 1.4f;
 	return EStateTreeRunStatus::Failed;
 }
 

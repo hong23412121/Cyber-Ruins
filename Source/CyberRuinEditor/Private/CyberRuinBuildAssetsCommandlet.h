@@ -29,6 +29,8 @@ struct FMonsterVisuals
 	TObjectPtr<class UBlendSpace> LocomotionBlendSpace;
 	float LocomotionPlayRate = 1.f;
 	TObjectPtr<class UAnimationAsset> PrimaryActionAnim;
+	/** 副行动动画（12-16 故障体新模型攻2）：空 = 无副招 */
+	TObjectPtr<class UAnimationAsset> SecondaryActionAnim;
 	TObjectPtr<class UAnimationAsset> HitReactAnim;
 	TObjectPtr<class UAnimationAsset> DeathAnim;
 };
@@ -84,13 +86,14 @@ private:
 
 	/**
 	 * 建怪物 AIC 蓝图（ACyberEnemyAIController 子类，指定 StateTree 资产 + 战斗底座 + 灰盒表现包）。
-	 * Health 烘焙 AIC 血量（玩家百血百盾基准：普通哨兵80/掠食者50，小BOSS裁决者150，终局大BOSS审计官350）；bDebugAutoTakeHit = 玩家贴近自动挨刀测试旗（DebugHitDamage 默认 25）。
+	 * Health 烘焙 AIC 血量（玩家百血百盾基准：普通哨兵80/掠食者50，小BOSS裁决者150，终局大BOSS审计官350）；
+	 * ShieldHealth 烘焙护盾血量上限（0=无盾；裁决者 300 = 玩家单发 20 × 15 发破盾转追杀）；bDebugAutoTakeHit = 玩家贴近自动挨刀测试旗（DebugHitDamage 默认 25）。
 	 * Visuals.LocomotionBlendSpace 非空时 AIC Tick 按速度驱动单节点混合；为空则不驱动（哨兵走 ABP）。
 	 * ParentAICClass 缺省 = ACyberEnemyAIController；审计官传 ACyberAuditorAIController（力场/回舱/勾取臂/240s 狂暴），
 	 * Montages 同时烘焙进其 CDO（注意：换父类须先删旧 BP_AIC 资产再跑，GetOrCreateBlueprint 不改已有 BP 的父类）。
 	 * bTargetOtherEnemies = 敌我不分（故障体 true：感知把其他活怪也当目标）。
 	 */
-	class UBlueprint* BuildEnemyAIC(const FString& AssetName, class UStateTree* InStateTree, bool bDebugAutoBreakShield, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals, class UClass* ParentAICClass = nullptr, const FAuditorMontageSet& Montages = FAuditorMontageSet(), bool bTargetOtherEnemies = false);
+	class UBlueprint* BuildEnemyAIC(const FString& AssetName, class UStateTree* InStateTree, float ShieldHealth, float Health, bool bDebugAutoTakeHit, const FMonsterVisuals& Visuals, class UClass* ParentAICClass = nullptr, const FAuditorMontageSet& Montages = FAuditorMontageSet(), bool bTargetOtherEnemies = false);
 
 	/**
 	 * 建怪壳蓝图（BP_BaseEnemy 子类 + AntiStuck 组件 + 可选 PatrolRoute + 指定 AIC）。
