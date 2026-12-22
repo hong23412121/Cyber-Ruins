@@ -21,4 +21,11 @@ public:
 	/** 向背包添加第 Index 种物资（走 TryAddItem 并触发自动同步）；返回中文提示 */
 	UFUNCTION(BlueprintCallable, Category = "Inventory|Use")
 	static FString AddBagItem(int32 Index, int32 Count);
+
+	/**
+	 * 安全扣除背包中指定物资（替代 BP_InventoryComponent.RemoveItem 的循环内删除缺陷）。
+	 * 兼容 ST_InventoryItem 蓝图 UDT 字段名带 GUID 后缀，逆序扣减避免索引错位，成功后触发 EV_AutoSyncBag。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Inventory")
+	static bool RemoveItemSafe(UObject* Inventory, UObject* Item, int32 Count);
 };

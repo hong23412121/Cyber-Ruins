@@ -1,4 +1,5 @@
 #include "AI/CyberAIFunctionLibrary.h"
+#include "Items/CyberItemUseLibrary.h"
 
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -287,41 +288,10 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 		return NAME_None;
 	}
 
-	// 4. 直接从 Items 数组扣除，避开 BP_InventoryComponent.RemoveItem 的蓝图缺陷
-	//（RemoveItem 在 ForEachLoop 循环体内直接 Remove Index 删除当前元素，会在大量扣除时
-	//  造成迭代错位/UMG 读取脏数组崩溃；且部分扣除分支 Set Array Elem 的 exec 引脚未接线）
-	int32 BestIndex = INDEX_NONE;
-	for (int32 Index = 0; Index < ItemsHelper.Num(); ++Index)
-	{
-		uint8* Elem = ItemsHelper.GetRawPtr(Index);
-		UObject* ItemData = DataSoftProp
-			? DataSoftProp->GetPropertyValue_InContainer(Elem).LoadSynchronous()
-			: DataObjProp->GetObjectPropertyValue_InContainer(Elem);
-		if (ItemData == BestItemData)
-		{
-			BestIndex = Index;
-			break;
-		}
-	}
-	if (BestIndex == INDEX_NONE)
+	// 4. 复用背包安全扣减（与 BP_InventoryComponent.RemoveItem 同一条 C++ 底层路径）
+	if (!UCyberItemUseLibrary::RemoveItemSafe(CompObj, BestItemData, BestQuantity))
 	{
 		return NAME_None;
-	}
-	uint8* BestElem = ItemsHelper.GetRawPtr(BestIndex);
-	const int32 CurrentQty = QtyProp->GetPropertyValue_InContainer(BestElem);
-	if (CurrentQty <= BestQuantity)
-	{
-		ItemsHelper.RemoveValues(BestIndex, 1);
-	}
-	else
-	{
-		QtyProp->SetPropertyValue_InContainer(BestElem, CurrentQty - BestQuantity);
-	}
-
-	// 5. 调 EV_AutoSyncBag 同步背包→存档（与蓝图 RemoveItem 成功链一致）
-	if (UFunction* SyncFn = CompObj->FindFunction(TEXT("EV_AutoSyncBag")))
-	{
-		CompObj->ProcessEvent(SyncFn, nullptr);
 	}
 
 	UE_LOG(LogTemp, Warning, TEXT("[审计官] 勾取臂从 %s 背包抢走最贵物品 %s ×%d（总价 %lld）"),

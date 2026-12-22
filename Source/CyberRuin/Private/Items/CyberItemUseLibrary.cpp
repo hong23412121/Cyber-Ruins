@@ -256,3 +256,97 @@ FString UCyberItemUseLibrary::AddBagItem(int32 Index, int32 Count)
 	UE_LOG(LogTemp, Display, TEXT("[AddBagItem] %s"), *Msg);
 	return Msg;
 }
+
+bool UCyberItemUseLibrary::RemoveItemSafe(UObject* Inventory, UObject* Item, int32 Count)
+{
+	if (!Inventory || !Item || Count <= 0)
+	{
+		return false;
+	}
+
+	// ST_InventoryItem 是蓝图 UserDefinedStruct，运行期字段名带 GUID 后缀
+	//（如 ItemData_2_80371C... / Quantity_5_9F86...），必须按前缀匹配。
+	auto FindUDTFieldByPrefix = [](const UStruct* S, const TCHAR* Prefix) -> FProperty*
+	{
+		if (!S) return nullptr;
+		for (TFieldIterator<FProperty> It(S); It; ++It)
+		{
+			if (It->GetName().StartsWith(Prefix)) return *It;
+		}
+		return nullptr;
+	};
+
+	FArrayProperty* ItemsProp = FindFProperty<FArrayProperty>(Inventory->GetClass(), TEXT("Items"));
+	FStructProperty* ElemStructProp = ItemsProp ? CastField<FStructProperty>(ItemsProp->Inner) : nullptr;
+	FProperty* DataProp = ElemStructProp ? FindUDTFieldByPrefix(ElemStructProp->Struct, TEXT("ItemData")) : nullptr;
+	FSoftObjectProperty* DataSoftProp = CastField<FSoftObjectProperty>(DataProp);
+	FObjectProperty* DataObjProp = CastField<FObjectProperty>(DataProp);
+	FIntProperty* QtyProp = CastField<FIntProperty>(ElemStructProp ? FindUDTFieldByPrefix(ElemStructProp->Struct, TEXT("Quantity")) : nullptr);
+	if (!ItemsProp || !ElemStructProp || (!DataSoftProp && !DataObjProp) || !QtyProp)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[RemoveItemSafe] 背包 Items/ItemData/Quantity 结构不匹配，取消扣除"));
+		return false;
+	}
+
+	FScriptArrayHelper ItemsHelper(ItemsProp, ItemsProp->ContainerPtrToValuePtr<void>(Inventory));
+	auto GetItemData = [&](uint8* Elem) -> UObject*
+	{
+		return DataSoftProp
+			? DataSoftProp->GetPropertyValue_InContainer(Elem).LoadSynchronous()
+			: DataObjProp->GetObjectPropertyValue_InContainer(Elem);
+	};
+
+	// 1) 先核对总数量，不足时完全不改动数组
+	int32 Total = 0;
+	for (int32 Index = 0; Index < ItemsHelper.Num(); ++Index)
+	{
+		uint8* Elem = ItemsHelper.GetRawPtr(Index);
+		if (GetItemData(Elem) == Item)
+		{
+			Total += FMath::Max(QtyProp->GetPropertyValue_InContainer(Elem), 0);
+		}
+	}
+	if (Total < Count)
+	{
+		return false;
+	}
+
+	// 2) 逆序扣减：删除当前索引不会影响更低索引，避免 ForEachLoop 内 Remove Index 的迭代错位
+	int32 Remaining = Count;
+	for (int32 Index = ItemsHelper.Num() - 1; Index >= 0 && Remaining > 0; --Index)
+	{
+		uint8* Elem = ItemsHelper.GetRawPtr(Index);
+		if (GetItemData(Elem) != Item)
+		{
+			continue;
+		}
+		const int32 Qty = QtyProp->GetPropertyValue_InContainer(Elem);
+		if (Qty <= 0)
+		{
+			ItemsHelper.RemoveValues(Index, 1);
+			continue;
+		}
+		if (Qty <= Remaining)
+		{
+			ItemsHelper.RemoveValues(Index, 1);
+			Remaining -= Qty;
+		}
+		else
+		{
+			QtyProp->SetPropertyValue_InContainer(Elem, Qty - Remaining);
+			Remaining = 0;
+		}
+	}
+	if (Remaining > 0)
+	{
+		return false;
+	}
+
+	// 3) 与蓝图成功链一致：触发背包→存档同步（项目内暂无对象绑定 OnInventoryChanged）
+	if (UFunction* SyncFn = Inventory->FindFunction(TEXT("EV_AutoSyncBag")))
+	{
+		Inventory->ProcessEvent(SyncFn, nullptr);
+	}
+	UE_LOG(LogTemp, Display, TEXT("[RemoveItemSafe] 从背包扣除 %s ×%d，剩余 %d 件"), *Item->GetName(), Count, ItemsHelper.Num());
+	return true;
+}
