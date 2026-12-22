@@ -40,9 +40,11 @@
 #include "StateTreeCompiler.h"
 #include "StateTreeCompilerLog.h"
 #include "StateTreeEditorData.h"
+#include "StateTreeEditorNode.h"
 #include "StateTreeReference.h"
 #include "StateTreeState.h"
 #include "UObject/Package.h"
+#include "UObject/UnrealType.h"
 #include "UObject/SavePackage.h"
 
 namespace
@@ -953,26 +955,34 @@ UBlueprint* UCyberRuinBuildAssetsCommandlet::BuildEnemyPawn(UBlueprint* InAICBlu
 				}
 			}
 
-			// 对齐胶囊体：12-13 实例归一后体型全在 BP 里（mesh 缩放 + 大胶囊），源 BP 变换是
-			// 1× 网格 + 88 半高时代的偏移不再匹配——自定胶囊时改用通用公式：
-			// 模型底部贴胶囊底部（适配原点在脚底/在模型中心的两种导入习惯——Catwalk 审计官
-			// 原点在模型中心 Z[-12,12]，Manny/Chen 原点在脚底 Z[0,H]，公式两者通吃）
+			// 对齐胶囊体：12-13 实例归一后体型全在 BP 里（mesh 缩放 + 大胶囊），源 BP 的位置是
+			// 1× 网格 + 88 半高时代的偏移不再匹配——位置改用通用公式：模型底部贴胶囊底部
+			// （适配原点在脚底/在模型中心的两种导入习惯——Catwalk 审计官原点在模型中心
+			// Z[-12,12]，Manny/Chen 原点在脚底 Z[0,H]，公式两者通吃）。
+			// 朝向：队友源 BP 调好的值优先——12-15 修复：3375afc 烘自定义胶囊后源 BP 路径被
+			// CapsuleHalfHeight<=0 条件短路，硬编码 -90°（Manny 模板惯例）套在陈昊天模型上
+			// → 裁决者模型在胶囊里横 90°，AI 正对人但模型侧对（两关均现）；无源 BP 才回退 -90°
 			FVector MeshRelativeLocation = FVector::ZeroVector;
-			FRotator MeshRelativeRotation = FRotator::ZeroRotator;
-			bool bHasTransform = false;
-			if (CapsuleHalfHeight <= 0.f && !MeshTransformSourceBP.IsEmpty())
+			FRotator MeshRelativeRotation = FRotator(0.f, -90.f, 0.f); // 回退：模板角色朝向（UE 惯例 -90° 偏转）
+			bool bHasSourceRotation = false;
+			if (!MeshTransformSourceBP.IsEmpty())
 			{
-				bHasTransform = GetMeshTransformFromBP(MeshTransformSourceBP, MeshRelativeLocation, MeshRelativeRotation);
+				FVector SourceLocation;
+				FRotator SourceRotation;
+				if (GetMeshTransformFromBP(MeshTransformSourceBP, SourceLocation, SourceRotation))
+				{
+					MeshRelativeRotation = SourceRotation;
+					bHasSourceRotation = true;
+				}
 			}
-			if (!bHasTransform)
-			{
-				const float CapsuleHalf = EnemyCharCDO->GetCapsuleComponent()
-					? EnemyCharCDO->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight() : 88.f;
-				const FBoxSphereBounds MeshBounds = MeshToBake->GetBounds();
-				const float MeshBottom = (MeshBounds.Origin.Z - MeshBounds.BoxExtent.Z) * FMath::Max(MeshScale, 0.1f);
-				MeshRelativeLocation = FVector(0.f, 0.f, -CapsuleHalf - MeshBottom);
-				MeshRelativeRotation = FRotator(0.f, -90.f, 0.f); // 模板角色朝向（UE 惯例 -90° 偏转）
-			}
+			const float CapsuleHalf = EnemyCharCDO->GetCapsuleComponent()
+				? EnemyCharCDO->GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight() : 88.f;
+			const FBoxSphereBounds MeshBounds = MeshToBake->GetBounds();
+			const float MeshBottom = (MeshBounds.Origin.Z - MeshBounds.BoxExtent.Z) * FMath::Max(MeshScale, 0.1f);
+			MeshRelativeLocation = FVector(0.f, 0.f, -CapsuleHalf - MeshBottom);
+			UE_LOG(LogTemp, Display, TEXT("[CyberRuinBuildAssets] %s mesh 朝向=%s（%s）相对Z=%.1f"),
+				*AssetName, *MeshRelativeRotation.ToString(),
+				bHasSourceRotation ? TEXT("源BP") : TEXT("回退-90°"), MeshRelativeLocation.Z);
 			EnemyMesh->SetRelativeLocation(MeshRelativeLocation, false);
 			EnemyMesh->SetRelativeRotation(MeshRelativeRotation, false);
 
@@ -1133,6 +1143,88 @@ namespace
 			Bounds.Origin.Z - Bounds.BoxExtent.Z, Bounds.Origin.Z + Bounds.BoxExtent.Z,
 			*RootBoneName, RootBindZ);
 	}
+
+	/** 探查辅助：dump 一个 EditorNode 的实例数据全部属性（名字=值 行）。
+	 *  原生任务参数在 Instance（FInstancedStruct）；蓝图节点才走 InstanceObject（UObject） */
+	void DumpStateTreeNode(const FStateTreeEditorNode& Node, const TCHAR* Prefix)
+	{
+		const UScriptStruct* TaskStruct = Node.Node.GetScriptStruct();
+		const FInstancedStruct& Inst = Node.Instance;
+		const UScriptStruct* InstStruct = Inst.GetScriptStruct();
+		if (InstStruct && Inst.GetMemory())
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   %s%s / 实例 %s"),
+				Prefix, TaskStruct ? *TaskStruct->GetName() : TEXT("?"), *InstStruct->GetName());
+			for (const FProperty* Prop = InstStruct->PropertyLink; Prop; Prop = Prop->PropertyLinkNext)
+			{
+				FString Value;
+				Prop->ExportTextItem_InContainer(Value, Inst.GetMemory(), nullptr, nullptr, PPF_None);
+				UE_LOG(LogTemp, Display, TEXT("[Probe]     %s=%s"), *Prop->GetName(), *Value);
+			}
+			return;
+		}
+		const UObject* Obj = Node.InstanceObject;
+		UE_LOG(LogTemp, Display, TEXT("[Probe]   %s%s"), Prefix, Obj ? *Obj->GetName() : TEXT("<无实例数据>"));
+		if (Obj)
+		{
+			for (const FProperty* Prop = Obj->GetClass()->PropertyLink; Prop; Prop = Prop->PropertyLinkNext)
+			{
+				FString Value;
+				Prop->ExportTextItem_InContainer(Value, Obj, nullptr, nullptr, PPF_None);
+				UE_LOG(LogTemp, Display, TEXT("[Probe]     %s=%s"), *Prop->GetName(), *Value);
+			}
+		}
+	}
+
+	/** 探查辅助：递归 dump 一个状态的任务 + 转换条件参数 */
+	void DumpStateTreeWalk(UStateTreeState* State)
+	{
+		if (!State)
+		{
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Probe] 状态[%s] 任务%d 转换%d"),
+			*State->Name.ToString(), State->Tasks.Num(), State->Transitions.Num());
+		for (const FStateTreeEditorNode& TaskNode : State->Tasks)
+		{
+			DumpStateTreeNode(TaskNode, TEXT("任务 "));
+		}
+		for (const FStateTreeTransition& Trans : State->Transitions)
+		{
+			UE_LOG(LogTemp, Display, TEXT("[Probe]   转换→%s（触发 %d）"),
+				*Trans.State.Name.ToString(), static_cast<int32>(Trans.Trigger));
+			for (const FStateTreeEditorNode& CondNode : Trans.Conditions)
+			{
+				DumpStateTreeNode(CondNode, TEXT("    条件 "));
+			}
+		}
+		for (UStateTreeState* Child : State->Children)
+		{
+			DumpStateTreeWalk(Child);
+		}
+	}
+
+	/** 探查辅助：dump StateTree 全部状态/任务/转换条件的 InstanceData 参数（12-15 对照洪手改 ST_Predator 用） */
+	void DumpStateTreeParams(const FString& AssetPath)
+	{
+		UStateTree* Tree = LoadObject<UStateTree>(nullptr, *AssetPath);
+		if (!Tree)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Probe] StateTree 加载失败: %s"), *AssetPath);
+			return;
+		}
+		UStateTreeEditorData* Ed = Cast<UStateTreeEditorData>(Tree->EditorData.Get());
+		if (!Ed)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Probe] %s 无 EditorData"), *AssetPath);
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Probe] ===== %s 全参数 ====="), *Tree->GetName());
+		for (UStateTreeState* Root : Ed->SubTrees)
+		{
+			DumpStateTreeWalk(Root);
+		}
+	}
 }
 
 int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
@@ -1173,6 +1265,46 @@ int32 UCyberRuinBuildAssetsCommandlet::ProbeDependencies()
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/glitch/glitch_walk"));
 	DumpMeshSize(TEXT("/Game/Chen/Monsters/swarm/swarm_move"));
 	DumpMeshSize(TEXT("/Game/Hong/Auditor/Catwalk_Idle_02"));
+
+	// 网格体朝向对照（12-15 裁决者侧对根因确认：源 BP 调好的朝向 vs 烘焙 CDO 实际朝向）
+	{
+		const TCHAR* SourceBPPaths[] = {
+			TEXT("/Game/Chen/Monsters/sentry/BP_Sentry.BP_Sentry"),
+			TEXT("/Game/Chen/Monsters/predator/BP_Predator.BP_Predator"),
+			TEXT("/Game/Chen/Monsters/arbiter/BP_Arbiter.BP_Arbiter"),
+			TEXT("/Game/Chen/Monsters/glitch/BP_Glitch.BP_Glitch"),
+		};
+		for (const TCHAR* BPPath : SourceBPPaths)
+		{
+			UBlueprint* SrcBP = LoadObject<UBlueprint>(nullptr, BPPath);
+			const ACharacter* SrcCDO = SrcBP && SrcBP->GeneratedClass
+				? Cast<ACharacter>(SrcBP->GeneratedClass->GetDefaultObject()) : nullptr;
+			const USkeletalMeshComponent* SrcMesh = SrcCDO ? SrcCDO->GetMesh() : nullptr;
+			UE_LOG(LogTemp, Display, TEXT("[Probe] 源BP %s mesh朝向 %s 相对Z %.1f"),
+				BPPath, SrcMesh ? *SrcMesh->GetRelativeRotation().ToString() : TEXT("<无mesh>"),
+				SrcMesh ? SrcMesh->GetRelativeLocation().Z : 0.f);
+		}
+		const TCHAR* BakedBPPaths[] = {
+			TEXT("/Game/XuTang/BP_Enemy_Sentinel.BP_Enemy_Sentinel"),
+			TEXT("/Game/XuTang/BP_Enemy_Predator.BP_Enemy_Predator"),
+			TEXT("/Game/XuTang/BP_Enemy_Arbiter.BP_Enemy_Arbiter"),
+			TEXT("/Game/XuTang/BP_Enemy_Glitch.BP_Enemy_Glitch"),
+			TEXT("/Game/XuTang/BP_Enemy_Auditor.BP_Enemy_Auditor"),
+		};
+		for (const TCHAR* BPPath : BakedBPPaths)
+		{
+			UBlueprint* BakedBP = LoadObject<UBlueprint>(nullptr, BPPath);
+			const ACharacter* BakedCDO = BakedBP && BakedBP->GeneratedClass
+				? Cast<ACharacter>(BakedBP->GeneratedClass->GetDefaultObject()) : nullptr;
+			const USkeletalMeshComponent* BakedMesh = BakedCDO ? BakedCDO->GetMesh() : nullptr;
+			UE_LOG(LogTemp, Display, TEXT("[Probe] 烘焙BP %s mesh朝向 %s 相对Z %.1f"),
+				BPPath, BakedMesh ? *BakedMesh->GetRelativeRotation().ToString() : TEXT("<无mesh>"),
+				BakedMesh ? BakedMesh->GetRelativeLocation().Z : 0.f);
+		}
+	}
+
+	// StateTree 全参数 dump（12-15：洪 856e76c 手改了烘焙资产 ST_Predator——重烘焙前把他的调参倒进 commandlet）
+	DumpStateTreeParams(TEXT("/Game/XuTang/ST_Predator.ST_Predator"));
 
 	// L_Test_AI 已摆实例的真实状态（实例固化的 mesh/scale 是否跟上了新 CDO）
 	{

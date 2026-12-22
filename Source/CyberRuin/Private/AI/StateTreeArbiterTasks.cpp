@@ -135,6 +135,9 @@ EStateTreeRunStatus FStateTreeArbiterGuardTask::Tick(FStateTreeExecutionContext&
 	if (FVector::Dist2D(PawnLoc, EnemyAIC->HomeLocation) > InstanceData.ReturnDistance)
 	{
 		EnemyAIC->ClearFocus(EAIFocusPriority::Gameplay);
+		// 回岗转身（12-15 用户要求"别倒退回去"）：悬浮怪 bUseControllerRotationYaw=true 无焦点不转身，
+		// 岗位点在身后时观感=倒滑回岗；清对目标聚焦后把岗位点设为焦点 → 面向岗位点正走回去
+		EnemyAIC->SetFocalPoint(EnemyAIC->HomeLocation);
 		if (!IsArbiterMoveActive(EnemyAIC))
 		{
 			// 悬浮怪回岗：目标 Z 压平到自身高度 + 直线移动（地面 NavMesh 路径点会把悬空怪卡在垂直差上）

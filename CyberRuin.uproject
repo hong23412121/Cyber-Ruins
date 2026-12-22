@@ -32,11 +32,12 @@
 			"Enabled": true
 		},
 		{
-			"Name": "ModularWeaponTrailsLite",
-			"Enabled": true,
-			"SupportedTargetPlatforms": [
-				"Win64"
-			]
+			"Name": "ModelContextProtocol",
+			"Enabled": true
+		},
+		{
+			"Name": "AllToolsets",
+			"Enabled": true
 		}
 	]
 }
