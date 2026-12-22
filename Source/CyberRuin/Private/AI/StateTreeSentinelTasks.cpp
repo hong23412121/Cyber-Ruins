@@ -5,6 +5,7 @@
 #include "AI/CyberEnemyAIController.h"
 #include "AI/PatrolRouteComponent.h"
 #include "AIController.h"
+#include "AITypes.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/Character.h"
@@ -55,6 +56,26 @@ namespace
 		case EPathFollowingRequestResult::Type::Failed: return TEXT("Failed");
 		default: return TEXT("Moving");
 		}
+	}
+
+	/** MoveToActor 但到达判定不含目标胶囊半径（12-16 掠食者站桩根因修复）：
+	 *  引擎 FAIMoveRequest 构造默认 bReachTestIncludesGoalRadius=true（AITypes.cpp 实锤），
+	 *  HasReachedInternal 的 UseRadius = AcceptanceRadius + GoalRadius + AgentRadius×1.1——
+	 *  玩家 x4 胶囊 ~135cm 被加进停止距离：名义追停 300 实际停 435（12-16 诊断日志实锤 435），
+	 *  卡进背刺触发圈 400 外的 400~435 死区环带 = AlreadyAtGoal 不再移动 + TargetInRange 永假 = 永久站桩。
+	 *  12-13 的 bStopOnOverlap=false 只关了 agent 半径（AgentRadiusMultiplier=0），goal 半径漏关——本函数补齐。
+	 *  关掉后停止距离 = 名义值，恢复"追停 ≤ 攻击触发"不变式（掠食者 300<400 / 哨兵 2000<2200 / 裁决者 2000<2400）。 */
+	EPathFollowingRequestResult::Type MoveToActorExactStop(AAIController* AI, AActor* Goal, float AcceptanceRadius)
+	{
+		FAIMoveRequest Req(Goal);
+		Req.SetAcceptanceRadius(AcceptanceRadius);
+		Req.SetReachTestIncludesAgentRadius(false);
+		Req.SetReachTestIncludesGoalRadius(false);
+		Req.SetUsePathfinding(true);
+		Req.SetAllowPartialPath(true);
+		Req.SetProjectGoalLocation(true);
+		Req.SetCanStrafe(true);
+		return AI->MoveTo(Req).Code;
 	}
 }
 
@@ -243,11 +264,11 @@ EStateTreeRunStatus FStateTreeChaseTargetTask::EnterState(FStateTreeExecutionCon
 	InstanceData.LastRequestedGoal = EnemyAIC->CurrentTarget->GetActorLocation();
 	EPathFollowingRequestResult::Type ReqResult =
 		HoverMoveTo(InstanceData.AIController.Get(), EnemyAIC->CurrentTarget->GetActorLocation(), InstanceData.AcceptanceRadius);
-	// bStopOnOverlay 必须关：默认 true 会把目标胶囊半径加进停止距离（玩家 r140 → 实停 = 参数+140），
-	// 追停永远比配置远一截，攻击触发判不过 = "追到身边站着不打"（12-13 日志实锤：掠食者冲刺停 419/413/423）
+	// 12-16 根因修复：回退寻路用 MoveToActorExactStop——bStopOnOverlap=false 只关 agent 半径，
+	// FAIMoveRequest 默认还含 goal 胶囊半径（玩家 x4 ~135 → 实停 300+135=435 > 背刺圈 400 = 站桩死区）
 	if (ReqResult == EPathFollowingRequestResult::Failed)
 	{
-		ReqResult = InstanceData.AIController->MoveToActor(EnemyAIC->CurrentTarget, InstanceData.AcceptanceRadius, /*bStopOnOverlap=*/false);
+		ReqResult = MoveToActorExactStop(InstanceData.AIController.Get(), EnemyAIC->CurrentTarget, InstanceData.AcceptanceRadius);
 	}
 	InstanceData.bLastRequestAtGoal = (ReqResult == EPathFollowingRequestResult::AlreadyAtGoal);
 	InstanceData.bLastRequestFailed = (ReqResult == EPathFollowingRequestResult::Failed);
@@ -276,7 +297,14 @@ EStateTreeRunStatus FStateTreeChaseTargetTask::Tick(FStateTreeExecutionContext& 
 	}
 
 	const FVector TargetLoc = Target->GetActorLocation();
-	const bool bGoalMoved = FVector::Dist2D(TargetLoc, InstanceData.LastRequestedGoal) > 50.f;
+	// 悬浮怪直线请求是固定点（不追踪目标），目标挪动超 150cm 须重发；地面怪走 MoveToActorExactStop
+	// 引擎自动跟随移动目标——手动重发每帧打断引擎跟随 = 原地转圈（12-17 成百上千条"目标挪动"日志实锤）。
+	// 重发条件只对悬浮怪生效。
+	ACharacter* ChaseChar = Cast<ACharacter>(InstanceData.AIController->GetPawn());
+	const bool bHoverChase = ChaseChar && ChaseChar->GetCharacterMovement()
+		&& ChaseChar->GetCharacterMovement()->MovementMode == MOVE_Flying;
+	const bool bGoalMoved = bHoverChase
+		&& FVector::Dist2D(TargetLoc, InstanceData.LastRequestedGoal) > 150.f;
 	// AlreadyAtGoal（已停进追停半径）不再每帧重发——目标挪动/换目标/真移动结束才重发，防刷屏；
 	// 寻路失败的重发按 0.25s 节流（2s 放弃窗口内不再每帧刷百行日志）
 	UWorld* World = InstanceData.AIController->GetWorld();
@@ -293,7 +321,7 @@ EStateTreeRunStatus FStateTreeChaseTargetTask::Tick(FStateTreeExecutionContext& 
 			HoverMoveTo(InstanceData.AIController.Get(), TargetLoc, InstanceData.AcceptanceRadius);
 		if (ReqResult == EPathFollowingRequestResult::Failed)
 		{
-			ReqResult = InstanceData.AIController->MoveToActor(Target, InstanceData.AcceptanceRadius, /*bStopOnOverlap=*/false);
+			ReqResult = MoveToActorExactStop(InstanceData.AIController.Get(), Target, InstanceData.AcceptanceRadius);
 		}
 		InstanceData.bLastRequestAtGoal = (ReqResult == EPathFollowingRequestResult::AlreadyAtGoal);
 		InstanceData.bLastRequestFailed = (ReqResult == EPathFollowingRequestResult::Failed);
@@ -308,9 +336,16 @@ EStateTreeRunStatus FStateTreeChaseTargetTask::Tick(FStateTreeExecutionContext& 
 		{
 			InstanceData.PathFailSeconds = 0.f;
 		}
-		UE_LOG(LogTemp, Display, TEXT("[追杀] %s 重发寻路（目标 %s，寻路=%s%s）"),
-			*GetNameSafe(InstanceData.AIController->GetPawn()), *Target->GetName(), PathRequestResultText(ReqResult),
-			bGoalMoved ? TEXT("，目标挪动") : TEXT(""));
+		// 重发寻路日志节流（12-22：75 只怪互殴期每拳 800cm 击退把目标打飞→路径高频失效重发，
+		// 单局 511 条刷屏；重发本身即自愈机制不动，只节流日志——全局 0.5s 一条保活性可见不淹日志）
+		static float LastRepathLogTime = -1.f;
+		if (Now - LastRepathLogTime >= 0.5f)
+		{
+			LastRepathLogTime = Now;
+			UE_LOG(LogTemp, Display, TEXT("[追杀] %s 重发寻路（目标 %s，寻路=%s%s）"),
+				*GetNameSafe(InstanceData.AIController->GetPawn()), *Target->GetName(), PathRequestResultText(ReqResult),
+				bGoalMoved ? TEXT("，目标挪动") : TEXT(""));
+		}
 	}
 	else if (bMoveActive)
 	{
@@ -373,21 +408,28 @@ EStateTreeRunStatus FStateTreeWarpUnstuckTask::EnterState(FStateTreeExecutionCon
 	}
 
 	const FVector Before = InstanceData.AIController->GetPawn()->GetActorLocation();
-	const bool bWarped = UCyberAIFunctionLibrary::WarpToNearestNavigable(InstanceData.AIController->GetPawn(), InstanceData.SearchRadius);
+	// 半径逐级放大重试（12-22 掠食者实锤：75 只怪环境被 RVO 挤下导航网格后，小半径搜索全灭 →
+	// 解卡失败刷屏几百条原地转圈）：1× 防穿帮优先，失败 ×10，再失败 ×50 大挪窝保命（总比原地雕像强）
+	bool bWarped = false;
+	for (const float Scale : { 1.f, 10.f, 50.f })
+	{
+		bWarped = UCyberAIFunctionLibrary::WarpToNearestNavigable(InstanceData.AIController->GetPawn(), InstanceData.SearchRadius * Scale);
+		if (bWarped)
+		{
+			break;
+		}
+	}
 	const FVector After = InstanceData.AIController->GetPawn()->GetActorLocation();
 	UE_LOG(LogTemp, Warning, TEXT("[解卡] %s 传送%s：Z %.0f → %.0f%s"),
 		*GetNameSafe(InstanceData.AIController->GetPawn()), bWarped ? TEXT("成功") : TEXT("失败"),
-		Before.Z, After.Z, bWarped ? TEXT("") : TEXT("（无可用点，回基础态等下次卡死再试）"));
+		Before.Z, After.Z, bWarped ? TEXT("") : TEXT("（放大到 ×50 仍无可用点，回基础态等卡死重累计再试）"));
 	// 失败必须 Failed 回基础态：本任务 bShouldCallTick=false，返回 Running = 无重试无出口的永久冻结
-	// （12-13 发现：AntiStuck 在非 Moving 态 0.5s 内清 bStuck，自转换也不会再触发）
-	// 12-13 修：传送成功即清卡死计时——自转换读的 bStuck 不清会"传送成功→仍卡死→原地再传"
-	// 每帧自循环（审计官日志实锤：Z 430→430 每帧连传 5 次）；清后若真还卡，AntiStuck 重新 3s 累计再解（体面重试）
-	if (bWarped)
+	// 12-13 修：传送成功即清卡死计时（防"传送成功→仍卡死→原地再传"每帧自循环）
+	// 12-22 修：失败也清——不清则回基础态 IsStuck 仍真 → 同帧再进解卡死循环（掠食者解卡失败刷屏实锤）；
+	// 清后真还卡，AntiStuck 重新 3s 累计再解（体面退避重试）
+	if (UAntiStuckComponent* AntiStuck = InstanceData.AIController->GetPawn()->FindComponentByClass<UAntiStuckComponent>())
 	{
-		if (UAntiStuckComponent* AntiStuck = InstanceData.AIController->GetPawn()->FindComponentByClass<UAntiStuckComponent>())
-		{
-			AntiStuck->ResetStuck();
-		}
+		AntiStuck->ResetStuck();
 	}
 	return bWarped
 		? EStateTreeRunStatus::Succeeded

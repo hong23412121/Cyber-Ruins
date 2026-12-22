@@ -212,8 +212,11 @@ bool ACyberAuditorAIController::PlayAttackMontage(EAuditorAttackType Type)
 	}
 
 	// 单节点蒙太奇通路：SetAnimationAsset 对蒙太奇走引擎原生 Montage_Play 分支
-	// 12-13 用户定稿：审计官四招统一 1.4x——压前摇（AOE 蓄力/反手起手观感过长）
-	PlayOneShot(Montage, 1.4f);
+	// 12-13 定稿：四招统一 1.4x 压前摇；12-22 用户定稿：拳/反手提速 2.5x——生效帧放回视觉接触帧后
+	// 伤害与画面同步（拳 0.32s / 反手 0.57s 真实前摇；原 1.4x 时伤害比动画接触早 0.36s 实锤脱节）；
+	// AOE/勾取保持 1.4x（AOE 红圈 1.2s 预警反应窗不能被提速吃掉）
+	const float MontagePlayRate = (Type == EAuditorAttackType::Punch || Type == EAuditorAttackType::Backhand) ? 2.5f : 1.4f;
+	PlayOneShot(Montage, MontagePlayRate);
 	if (!IsActionPlaying())
 	{
 		return false; // 上一发没播完（受击表现占着一次性动作槽）

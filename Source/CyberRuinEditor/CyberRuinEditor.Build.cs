@@ -13,8 +13,10 @@ public class CyberRuinEditor : ModuleRules
 			"CoreUObject",
 			"Engine",
 			"UnrealEd",              // 编辑器工具
+			"BSPUtils",              // FBSPOps::csgPrepMovingBrush（程序化建 NavMeshBoundsVolume brush）
 			"Kismet",                 // FKismetEditorUtilities::CreateBlueprint（程序化建 BP）
 			"AIModule",
+			"NavigationSystem",      // UNavigationSystemV1::ProjectPointToNavigation（测试关实例重贴）
 			"GameplayTags",
 			"StateTreeModule",
 			"StateTreeEditorModule",  // UStateTreeEditorData / FStateTreeCompiler（程序化建 ST）

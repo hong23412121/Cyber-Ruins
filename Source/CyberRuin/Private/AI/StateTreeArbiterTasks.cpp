@@ -67,8 +67,14 @@ namespace
 				SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 				SpawnParams.Owner = EnemyAIC->GetPawn();
 				SpawnParams.Instigator = Cast<APawn>(EnemyAIC->GetPawn());
-				World->SpawnActor<AActor>(BulletClass, MuzzleLoc,
-					FRotationMatrix::MakeFromX(TargetLoc - MuzzleLoc).Rotator(), SpawnParams);
+			AActor* SpawnedBullet = World->SpawnActor<AActor>(BulletClass, MuzzleLoc,
+				FRotationMatrix::MakeFromX(TargetLoc - MuzzleLoc).Rotator(), SpawnParams);
+			if (SpawnedBullet)
+			{
+				// 纯视觉弹道（伤害走上方距离判定）：子弹 Cube 带阻挡碰撞会把玩家卡死
+				// （12-22 PIE 实锤 LogCharacterMovement stuck on BP_ArbiterBullet，穿透深度 32cm），关碰撞
+				SpawnedBullet->SetActorEnableCollision(false);
+			}
 			}
 		}
 		// 距离命中判定（主角方距离击中判定的怪侧来源）：出膛瞬间超出 FireHitRange 即落空
@@ -105,13 +111,9 @@ EStateTreeRunStatus FStateTreeArbiterGuardTask::EnterState(FStateTreeExecutionCo
 	}
 
 	InstanceData.LastFireLogTime = -1.f;
-	InstanceData.VisibleAccum = 0.f;
 
-	// 调试循环：回岗即视为换了一面新盾（真循环里破盾→击杀/丢失后回岗同理）
-	if (EnemyAIC->bDebugAutoBreakShield)
-	{
-		EnemyAIC->bShieldBroken = false;
-	}
+	// 盾是一次性的（12-22 用户定稿）：只减不回、破了永远保持破——本任务无任何重铸逻辑
+	//（原"回岗重铸"已删：战斗中弹回守盾态被静默回满盾血，盾血 40→280 反复跳回实锤后用户裁决删除）
 
 	UE_LOG(LogTemp, Display, TEXT("[裁决者] %s 进入守盾警戒（岗位点 %s）"),
 		*GetNameSafe(EnemyAIC->GetPawn()), *EnemyAIC->HomeLocation.ToCompactString());
@@ -157,7 +159,6 @@ EStateTreeRunStatus FStateTreeArbiterGuardTask::Tick(FStateTreeExecutionContext&
 				EnemyAIC->MoveToLocation(EnemyAIC->HomeLocation, 100.f, true, true, true);
 			}
 		}
-		InstanceData.VisibleAccum = 0.f;
 		return EStateTreeRunStatus::Running;
 	}
 
@@ -174,24 +175,10 @@ EStateTreeRunStatus FStateTreeArbiterGuardTask::Tick(FStateTreeExecutionContext&
 			InstanceData.LastFireLogTime = World->GetTimeSeconds();
 			ArbiterFireShot(EnemyAIC, Target, InstanceData.FireDamage, InstanceData.FireRange, InstanceData.FireHitRange);
 		}
-
-		// 调试自动破盾：目标持续在射程内可见 → 视为火力压制破盾
-		if (EnemyAIC->bDebugAutoBreakShield && !EnemyAIC->bShieldBroken && Dist <= InstanceData.FireRange)
-		{
-			InstanceData.VisibleAccum += DeltaTime;
-			if (InstanceData.VisibleAccum >= InstanceData.DebugBreakSeconds)
-			{
-				EnemyAIC->bShieldBroken = true;
-				EnemyAIC->PlayHitReact();
-				UE_LOG(LogTemp, Warning, TEXT("[裁决者] %s 护盾被持续火力击破！转入追杀"),
-					*GetNameSafe(EnemyAIC->GetPawn()));
-			}
-		}
 	}
 	else
 	{
 		EnemyAIC->ClearFocus(EAIFocusPriority::Gameplay);
-		InstanceData.VisibleAccum = 0.f;
 	}
 	return EStateTreeRunStatus::Running;
 }

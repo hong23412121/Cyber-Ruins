@@ -15,6 +15,7 @@ public class CyberRuin : ModuleRules
 			"AIModule",              // AAIController / CrowdFollowing / AIPerception / EPathFollowingStatus
 			"NavigationSystem",      // UNavigationSystemV1 / FNavLocation
 			"GameplayTags",          // 原生 GameplayTag（Event.Enemy.Seen/Lost）
+			"EnhancedInput",         // ACyberTestPlayerController 挂 IMC 输入映射（测试关卡键位）
 			"StateTreeModule",       // UStateTree 资产类型 / FStateTreeTaskBase / FStateTreeConditionBase
 			"GameplayStateTreeModule" // UStateTreeAIComponent / FStateTreeAITaskBase / 引擎 MoveTo 任务
 		});

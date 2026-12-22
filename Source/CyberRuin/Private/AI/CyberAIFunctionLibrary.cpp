@@ -4,7 +4,10 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/Controller.h"
+#include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
+#include "Kismet/GameplayStatics.h"
 #include "NavigationSystem.h"
 #include "UObject/UnrealType.h"
 
@@ -32,10 +35,11 @@ bool UCyberAIFunctionLibrary::WarpToNearestNavigable(AActor* Actor, float Search
 	const FVector From = Actor->GetActorLocation();
 	FNavLocation Out;
 
-	// 先试原地投影（多数卡死只差一步），失败再随机找近旁可达点。
-	// 显式大窗口 (150,150,1000)：引擎默认 DefaultQueryExtent 只有 (50,50,250)——
-	// Actor 位置是胶囊中心（x2 怪约 +150、x4 玩家约 +380），悬浮怪更高，垂直差超 250 全部投影失败
+	// 三步：原地紧投影（150 窗口）→ 原地宽投影（500 窗口——12-22 哨兵实锤站在 ~90cm 高的大道具顶上：
+	// 紧窗口水平够不着网格、GetRandomPointInNavigableRadius 默认垂直窗口 250 也够不着胶囊中心 → 全灭）→
+	// 随机可达点兜底
 	if (NavSys->ProjectPointToNavigation(From, Out, FVector(150.f, 150.f, 1000.f)) ||
+		NavSys->ProjectPointToNavigation(From, Out, FVector(500.f, 500.f, 1000.f)) ||
 		NavSys->GetRandomPointInNavigableRadius(From, SearchRadius, Out))
 	{
 		// 悬浮怪（Flying 模式）解卡传送保持自身高度：投影点在地面 NavMesh 平面，
@@ -143,7 +147,16 @@ bool UCyberAIFunctionLibrary::ApplyDamageToActor(AActor* Target, float Amount, A
 	static UClass* DamageableInterface = LoadObject<UClass>(nullptr, TEXT("/Game/Core/Interfaces/BPI_Damageable.BPI_Damageable_C"));
 	if (!DamageableInterface || !Target->GetClass()->ImplementsInterface(DamageableInterface))
 	{
-		return false;
+		// 引擎伤害兜底（12-22 用户实锤：故障体敌我不分打其他怪不掉血——怪没实现 BPI_Damageable）：
+		// 走 UGameplayStatics::ApplyDamage → 怪的 OnTakeAnyDamage → HandlePawnDamaged → ApplyHit 真扣血。
+		// 玩家实现接口走蓝图通路；怪走本通路——怪打怪伤害闭环（审计官力场/裁决者护盾照常各自接管）
+		AController* InstigatorController = nullptr;
+		if (const APawn* CauserPawn = Cast<APawn>(Causer))
+		{
+			InstigatorController = CauserPawn->GetController();
+		}
+		UGameplayStatics::ApplyDamage(Target, Amount, InstigatorController, Causer, UDamageType::StaticClass());
+		return true;
 	}
 
 	UFunction* Fn = Target->FindFunction(TEXT("ApplyDamage"));
