@@ -31,7 +31,8 @@ bool FStateTreeIsFarFromHomeCondition::TestCondition(FStateTreeExecutionContext&
 		return false;
 	}
 
-	return FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), EnemyAIC->HomeLocation) > InstanceData.MaxDistance;
+	const bool bFar = FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), EnemyAIC->HomeLocation) > InstanceData.MaxDistance;
+	return InstanceData.bInvert ? !bFar : bFar;
 }
 
 bool FStateTreeIsSpottedCondition::TestCondition(FStateTreeExecutionContext& Context) const
@@ -103,6 +104,18 @@ bool FStateTreeTargetInRangeCondition::TestCondition(FStateTreeExecutionContext&
 	}
 
 	return FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), EnemyAIC->CurrentTarget->GetActorLocation()) <= InstanceData.Range;
+}
+
+bool FStateTreeTargetBeyondRangeCondition::TestCondition(FStateTreeExecutionContext& Context) const
+{
+	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
+	const ACyberEnemyAIController* EnemyAIC = Cast<ACyberEnemyAIController>(InstanceData.AIController.Get());
+	if (!EnemyAIC || !EnemyAIC->GetPawn() || !EnemyAIC->CurrentTarget)
+	{
+		return false;
+	}
+
+	return FVector::Dist2D(EnemyAIC->GetPawn()->GetActorLocation(), EnemyAIC->CurrentTarget->GetActorLocation()) > InstanceData.Range;
 }
 
 bool FStateTreeRandomChanceCondition::TestCondition(FStateTreeExecutionContext& Context) const

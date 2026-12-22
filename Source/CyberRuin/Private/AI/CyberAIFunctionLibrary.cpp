@@ -1,10 +1,14 @@
 #include "AI/CyberAIFunctionLibrary.h"
+#include "Items/CyberItemUseLibrary.h"
 
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/Controller.h"
+#include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
+#include "Kismet/GameplayStatics.h"
 #include "NavigationSystem.h"
 #include "UObject/UnrealType.h"
 
@@ -32,10 +36,11 @@ bool UCyberAIFunctionLibrary::WarpToNearestNavigable(AActor* Actor, float Search
 	const FVector From = Actor->GetActorLocation();
 	FNavLocation Out;
 
-	// 先试原地投影（多数卡死只差一步），失败再随机找近旁可达点。
-	// 显式大窗口 (150,150,1000)：引擎默认 DefaultQueryExtent 只有 (50,50,250)——
-	// Actor 位置是胶囊中心（x2 怪约 +150、x4 玩家约 +380），悬浮怪更高，垂直差超 250 全部投影失败
+	// 三步：原地紧投影（150 窗口）→ 原地宽投影（500 窗口——12-22 哨兵实锤站在 ~90cm 高的大道具顶上：
+	// 紧窗口水平够不着网格、GetRandomPointInNavigableRadius 默认垂直窗口 250 也够不着胶囊中心 → 全灭）→
+	// 随机可达点兜底
 	if (NavSys->ProjectPointToNavigation(From, Out, FVector(150.f, 150.f, 1000.f)) ||
+		NavSys->ProjectPointToNavigation(From, Out, FVector(500.f, 500.f, 1000.f)) ||
 		NavSys->GetRandomPointInNavigableRadius(From, SearchRadius, Out))
 	{
 		// 悬浮怪（Flying 模式）解卡传送保持自身高度：投影点在地面 NavMesh 平面，
@@ -143,7 +148,16 @@ bool UCyberAIFunctionLibrary::ApplyDamageToActor(AActor* Target, float Amount, A
 	static UClass* DamageableInterface = LoadObject<UClass>(nullptr, TEXT("/Game/Core/Interfaces/BPI_Damageable.BPI_Damageable_C"));
 	if (!DamageableInterface || !Target->GetClass()->ImplementsInterface(DamageableInterface))
 	{
-		return false;
+		// 引擎伤害兜底（12-22 用户实锤：故障体敌我不分打其他怪不掉血——怪没实现 BPI_Damageable）：
+		// 走 UGameplayStatics::ApplyDamage → 怪的 OnTakeAnyDamage → HandlePawnDamaged → ApplyHit 真扣血。
+		// 玩家实现接口走蓝图通路；怪走本通路——怪打怪伤害闭环（审计官力场/裁决者护盾照常各自接管）
+		AController* InstigatorController = nullptr;
+		if (const APawn* CauserPawn = Cast<APawn>(Causer))
+		{
+			InstigatorController = CauserPawn->GetController();
+		}
+		UGameplayStatics::ApplyDamage(Target, Amount, InstigatorController, Causer, UDamageType::StaticClass());
+		return true;
 	}
 
 	UFunction* Fn = Target->FindFunction(TEXT("ApplyDamage"));
@@ -200,14 +214,39 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 		return NAME_None;
 	}
 
-	// 2. 背包 Items 数组（ST_InventoryItem{ ItemData(SoftObject→DA_LootItemBase), Quantity(int) }）
+	// 2. 背包 Items 数组（ST_InventoryItem{ ItemData, Quantity }）
+	// 注意：ST_InventoryItem 是蓝图 UserDefinedStruct，运行期 FProperty 名带 GUID 后缀
+	//（实锤 ItemData_2_80371C... / Quantity_5_9F86...），精确按 "ItemData" 查会恒为空，故按前缀匹配。
+	auto FindUDTFieldByPrefix = [](const UStruct* S, const TCHAR* Prefix) -> FProperty*
+	{
+		if (!S) return nullptr;
+		for (TFieldIterator<FProperty> It(S); It; ++It)
+		{
+			if (It->GetName().StartsWith(Prefix)) return *It;
+		}
+		return nullptr;
+	};
 	FArrayProperty* ItemsProp = FindFProperty<FArrayProperty>(CompObj->GetClass(), TEXT("Items"));
 	FStructProperty* ElemStructProp = ItemsProp ? CastField<FStructProperty>(ItemsProp->Inner) : nullptr;
-	FSoftObjectProperty* DataProp = ElemStructProp ? FindFProperty<FSoftObjectProperty>(ElemStructProp->Struct, TEXT("ItemData")) : nullptr;
-	FIntProperty* QtyProp = ElemStructProp ? FindFProperty<FIntProperty>(ElemStructProp->Struct, TEXT("Quantity")) : nullptr;
-	if (!ItemsProp || !ElemStructProp || !DataProp || !QtyProp)
+	FProperty* DataProp = ElemStructProp ? FindUDTFieldByPrefix(ElemStructProp->Struct, TEXT("ItemData")) : nullptr;
+	FSoftObjectProperty* DataSoftProp = CastField<FSoftObjectProperty>(DataProp);
+	FObjectProperty* DataObjProp = CastField<FObjectProperty>(DataProp);
+	FIntProperty* QtyProp = CastField<FIntProperty>(ElemStructProp ? FindUDTFieldByPrefix(ElemStructProp->Struct, TEXT("Quantity")) : nullptr);
+	if (!ItemsProp || !ElemStructProp || (!DataSoftProp && !DataObjProp) || !QtyProp)
 	{
-		UE_LOG(LogTemp, Display, TEXT("[审计官] %s 的背包结构与预期不符（缺 Items/ItemData/Quantity），勾取臂落空"), *GetNameSafe(Target));
+		UE_LOG(LogTemp, Warning, TEXT("[审计官] %s 的背包结构与预期不符（Items=%s, Elem=%s, ItemDataSoft=%d, ItemDataObj=%d, Quantity=%s），勾取臂落空"),
+			*GetNameSafe(Target),
+			ItemsProp ? *ItemsProp->GetClass()->GetName() : TEXT("null"),
+			ElemStructProp ? *GetNameSafe(ElemStructProp->Struct) : TEXT("null"),
+			DataSoftProp ? 1 : 0, DataObjProp ? 1 : 0,
+			QtyProp ? *QtyProp->GetClass()->GetName() : TEXT("null"));
+		if (ElemStructProp)
+		{
+			for (TFieldIterator<FProperty> It(ElemStructProp->Struct); It; ++It)
+			{
+				UE_LOG(LogTemp, Display, TEXT("[审计官]   ST 字段 %s : %s"), *It->GetName(), *It->GetClass()->GetName());
+			}
+		}
 		return NAME_None;
 	}
 
@@ -220,13 +259,19 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 	for (int32 Index = 0; Index < ItemsHelper.Num(); ++Index)
 	{
 		uint8* Elem = ItemsHelper.GetRawPtr(Index);
-		UObject* ItemData = DataProp->GetPropertyValue_InContainer(Elem).LoadSynchronous();
+		UObject* ItemData = DataSoftProp
+			? DataSoftProp->GetPropertyValue_InContainer(Elem).LoadSynchronous()
+			: DataObjProp->GetObjectPropertyValue_InContainer(Elem);
 		if (!ItemData)
 		{
 			continue;
 		}
-		FUInt64Property* ValueProp = FindFProperty<FUInt64Property>(ItemData->GetClass(), TEXT("Value"));
-		const int64 ItemValue = ValueProp ? static_cast<int64>(ValueProp->GetPropertyValue_InContainer(ItemData)) : 0;
+		FUInt64Property* ValueU64 = FindFProperty<FUInt64Property>(ItemData->GetClass(), TEXT("Value"));
+		FIntProperty* ValueInt = FindFProperty<FIntProperty>(ItemData->GetClass(), TEXT("Value"));
+		FDoubleProperty* ValueDbl = FindFProperty<FDoubleProperty>(ItemData->GetClass(), TEXT("Value"));
+		const int64 ItemValue = ValueU64 ? static_cast<int64>(ValueU64->GetPropertyValue_InContainer(ItemData))
+			: ValueInt ? static_cast<int64>(ValueInt->GetPropertyValue_InContainer(ItemData))
+			: ValueDbl ? static_cast<int64>(ValueDbl->GetPropertyValue_InContainer(ItemData)) : 0;
 		const int32 Quantity = FMath::Max(QtyProp->GetPropertyValue_InContainer(Elem), 1);
 		const int64 TotalValue = ItemValue * Quantity;
 		if (TotalValue > BestTotalValue)
@@ -243,34 +288,11 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 		return NAME_None;
 	}
 
-	// 4. 调 BP_InventoryComponent.RemoveItem(Item, Count) 移除（蓝图函数反射调用）
-	UFunction* RemoveFn = CompObj->FindFunction(TEXT("RemoveItem"));
-	if (!RemoveFn)
+	// 4. 复用背包安全扣减（与 BP_InventoryComponent.RemoveItem 同一条 C++ 底层路径）
+	if (!UCyberItemUseLibrary::RemoveItemSafe(CompObj, BestItemData, BestQuantity))
 	{
-		UE_LOG(LogTemp, Display, TEXT("[审计官] %s 的背包没有 RemoveItem 函数，勾取臂落空"), *GetNameSafe(Target));
 		return NAME_None;
 	}
-
-	uint8* Parms = (uint8*)FMemory::Malloc(RemoveFn->ParmsSize);
-	FMemory::Memzero(Parms, RemoveFn->ParmsSize);
-	for (TFieldIterator<FProperty> It(RemoveFn); It; ++It)
-	{
-		FProperty* Prop = *It;
-		if (Prop->HasAnyPropertyFlags(CPF_ReturnParm))
-		{
-			continue;
-		}
-		if (FObjectProperty* ObjProp = CastField<FObjectProperty>(Prop))
-		{
-			ObjProp->SetObjectPropertyValue_InContainer(Parms, BestItemData);
-		}
-		else if (FIntProperty* IntProp = CastField<FIntProperty>(Prop))
-		{
-			IntProp->SetPropertyValue_InContainer(Parms, BestQuantity);
-		}
-	}
-	CompObj->ProcessEvent(RemoveFn, Parms);
-	FMemory::Free(Parms);
 
 	UE_LOG(LogTemp, Warning, TEXT("[审计官] 勾取臂从 %s 背包抢走最贵物品 %s ×%d（总价 %lld）"),
 		*GetNameSafe(Target), *BestItemData->GetName(), BestQuantity, BestTotalValue);

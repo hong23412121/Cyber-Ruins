@@ -7,9 +7,11 @@
 #include "Animation/AnimSingleNodeInstance.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimationAsset.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StateTreeAIComponent.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "Navigation/CrowdFollowingComponent.h"
@@ -71,6 +73,8 @@ void ACyberEnemyAIController::OnPossess(APawn* InPawn)
 	if (StateTreeComp && EnemyStateTree)
 	{
 		const bool bWasRunning = StateTreeComp->IsRunning();
+		UE_LOG(LogTemp, Warning, TEXT("[AI启动] %s OnPossess：bWasRunning=%d Pawn=%s"),
+			*GetNameSafe(InPawn), bWasRunning ? 1 : 0, *GetNameSafe(GetPawn()));
 		if (bWasRunning)
 		{
 			StateTreeComp->StopLogic(TEXT("RebindStateTree")); // TEXT放的是写给日志的停机原因
@@ -80,11 +84,32 @@ void ACyberEnemyAIController::OnPossess(APawn* InPawn)
 		{
 			StateTreeComp->StartLogic();
 		}
+		else
+		{
+			// UE5.8 possess 链（Controller.cpp:342→378 实锤）：OnPossess 派发在 SetPawn 之前——
+			// 此刻 GetPawn()=null，立即补启动 SetContextRequirements 仍找不到 Pawn（12-17 日志实锤 Pawn=None）。
+			// 延迟到下一帧（possess 已完成）再补启动；IsRunning 检查天然防双启动：
+			// 摆放怪组件 BeginPlay 自启动成功后 IsRunning=true 自动跳过。
+			TWeakObjectPtr<ACyberEnemyAIController> WeakThis(this);
+			GetWorldTimerManager().SetTimerForNextTick([WeakThis]()
+			{
+				ACyberEnemyAIController* AIC = WeakThis.Get();
+				if (AIC && AIC->StateTreeComp && !AIC->StateTreeComp->IsRunning() && AIC->GetPawn())
+				{
+					AIC->StateTreeComp->StartLogic();
+					UE_LOG(LogTemp, Warning, TEXT("[AI启动] %s 下一帧补启动 IsRunning=%d"),
+						*GetNameSafe(AIC->GetPawn()), AIC->StateTreeComp->IsRunning() ? 1 : 0);
+				}
+			});
+		}
 	}
 
 	// 记录出生点：哨兵 15m / 裁决者 30m 的 leash 基准（StateTree 条件直接读）
 	HomeLocation = InPawn ? InPawn->GetActorLocation() : FVector::ZeroVector;
 	// 获取实物此刻的身体坐标，防御性写法
+
+	// 护盾初始化满盾（裁决者 300；其余怪 ShieldHealthMax=0 无盾，分支不进）
+	ShieldHealth = ShieldHealthMax;
 
 	// 玩家打怪闭环：玩家武器（RifleHitscan/KnifeHitCheck）走引擎 ApplyDamage → OnTakeAnyDamage，
 	// 这里转发进扣血链路（弹道已判定命中，无需再做距离判定）
@@ -136,16 +161,36 @@ void ACyberEnemyAIController::HandleTargetPerceptionUpdated(AActor* Actor, FAISt
 		}
 	}
 
-	bCanSeeTarget = Stimulus.WasSuccessfullySensed();
-	// 丢失时必须清空 CurrentTarget（12-13 日志实锤：不清空则漫游态"有目标就再绕后"门槛永真，
-	// 掠食者对看不见也够不着的目标无限循环绕后/空冲，永不真正脱战）
-	CurrentTarget = bCanSeeTarget ? Actor : nullptr;
+	// 故障体优先玩家（12-22 用户定稿）：视野内同时有玩家和其他怪时打玩家——
+	// 当前目标已是玩家时，看见其他怪不换目标不清状态（玩家丢了才会捡怪目标）
+	if (bTargetOtherEnemies && CurrentTarget != nullptr)
+	{
+		const APawn* CurrentTargetPawn = Cast<APawn>(CurrentTarget.Get());
+		if (CurrentTargetPawn && CurrentTargetPawn->IsPlayerControlled()
+			&& SensedPawn != GetPawn() && !SensedPawn->IsPlayerControlled())
+		{
+			return;
+		}
+	}
 
-	UE_LOG(LogTemp, Display, TEXT("[Perception] %s %s %s（距离 %.0fcm）"),
+	bCanSeeTarget = Stimulus.WasSuccessfullySensed();
+	// relentless 锁定（掠食者 12-22 用户定稿"只受感知位置影响，不受视觉遮挡影响"）：
+	// 丢失翻转时目标还锁着 → 不清目标不发 EnemyLost，追击穿墙跟活体位置；
+	// 放弃条件只剩 Tick 的"距家超 RelentlessLeashDistance"（放弃后须重新看见才再锁）
+	const bool bKeepLocked = bRelentlessPursuit && !bCanSeeTarget && CurrentTarget == Actor;
+	if (!bKeepLocked)
+	{
+		// 丢失时必须清空 CurrentTarget（12-13 日志实锤：不清空则漫游态"有目标就再绕后"门槛永真，
+		// 掠食者对看不见也够不着的目标无限循环绕后/空冲，永不真正脱战）
+		CurrentTarget = bCanSeeTarget ? Actor : nullptr;
+	}
+
+	UE_LOG(LogTemp, Display, TEXT("[Perception] %s %s %s（距离 %.0fcm%s）"),
 		*GetNameSafe(GetPawn()),
 		bCanSeeTarget ? TEXT("看见") : TEXT("丢失"),
 		*GetNameSafe(Actor),
-		Actor ? FVector::Dist(GetPawn() ? GetPawn()->GetActorLocation() : FVector::ZeroVector, Actor->GetActorLocation()) : -1.f);
+		Actor ? FVector::Dist(GetPawn() ? GetPawn()->GetActorLocation() : FVector::ZeroVector, Actor->GetActorLocation()) : -1.f,
+		bKeepLocked ? TEXT("，锁定不放（无视遮挡）") : TEXT(""));
 
 	if (!StateTreeComp)
 	{
@@ -158,7 +203,7 @@ void ACyberEnemyAIController::HandleTargetPerceptionUpdated(AActor* Actor, FAISt
 		SeenPayload.Target = Actor;
 		StateTreeComp->SendStateTreeEvent(FCyberRuinNativeTags::Get().EnemySeen, FConstStructView::Make(SeenPayload), TEXT("Perception"));
 	}
-	else
+	else if (!bKeepLocked)
 	{
 		StateTreeComp->SendStateTreeEvent(FCyberRuinNativeTags::Get().EnemyLost, FConstStructView(), TEXT("Perception"));
 	}
@@ -238,6 +283,24 @@ void ACyberEnemyAIController::Tick(float DeltaSeconds)
 			if (StateTreeComp)
 			{
 				StateTreeComp->SendStateTreeEvent(FCyberRuinNativeTags::Get().EnemyLost, FConstStructView(), TEXT("TargetDead"));
+			}
+		}
+	}
+
+	// relentless 追击距离（掠食者 12-22 用户定稿 20000）：距家超此值放弃锁定（清目标+发 EnemyLost），
+	// ST 走既有丢失转换回待机——放弃后须重新看见才再锁，防"leash 拉回→立刻再锁"乒乓
+	if (bRelentlessPursuit && CurrentTarget != nullptr && GetPawn())
+	{
+		const float HomeDist = FVector::Dist2D(GetPawn()->GetActorLocation(), HomeLocation);
+		if (HomeDist > RelentlessLeashDistance)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[掠食者] %s 追出 %.0fcm（距家超 %.0f），放弃锁定"),
+				*GetNameSafe(GetPawn()), HomeDist, RelentlessLeashDistance);
+			CurrentTarget = nullptr;
+			bCanSeeTarget = false;
+			if (StateTreeComp)
+			{
+				StateTreeComp->SendStateTreeEvent(FCyberRuinNativeTags::Get().EnemyLost, FConstStructView(), TEXT("RelentlessLeash"));
 			}
 		}
 	}
@@ -323,6 +386,11 @@ void ACyberEnemyAIController::Tick(float DeltaSeconds)
 void ACyberEnemyAIController::PlayPrimaryAction()
 {
 	PlayOneShot(PrimaryActionAnim);
+}
+
+void ACyberEnemyAIController::PlaySecondaryAction()
+{
+	PlayOneShot(SecondaryActionAnim);
 }
 
 void ACyberEnemyAIController::PlayHitReact()
@@ -430,6 +498,31 @@ void ACyberEnemyAIController::ApplyHit(int32 Damage)
 		return;
 	}
 
+	// 护盾期（裁决者，12-22 伤害驱动破盾）：伤害由盾吸收不进血量；盾血耗尽 = 破盾转追杀
+	// （bShieldBroken → ST_Arbiter 的 IsShieldBroken 条件放行守盾警戒 → 追杀转换）
+	if (ShieldHealthMax > 0.f && !bShieldBroken)
+	{
+		ShieldHealth -= Damage;
+		if (ShieldHealth <= 0.f)
+		{
+			ShieldHealth = 0.f;
+			bShieldBroken = true;
+			PlayHitReact(); // 破盾表现（MM_Attack_03 替身）
+			// 破盾时目标不在视野（超视距狙盾）：追杀态无目标进不去，留在守盾态保持破盾——看见即追，
+			// 不秒回岗重铸白送满盾（12-22 修复：原日志固定喊"转入追杀"但实际秒重铸，15 发白打）
+			UE_LOG(LogTemp, Warning, TEXT("[裁决者] %s 护盾被击破！%s"),
+				*GetNameSafe(GetPawn()),
+				CurrentTarget ? TEXT("转入追杀") : TEXT("目标不在视野——保持破盾，看见即追"));
+		}
+		else
+		{
+			PlayHitReact();
+			UE_LOG(LogTemp, Warning, TEXT("[裁决者] %s 护盾吸收伤害 %d，剩余盾血 %.0f / %.0f"),
+				*GetNameSafe(GetPawn()), Damage, ShieldHealth, ShieldHealthMax);
+		}
+		return;
+	}
+
 	Health -= Damage;
 	if (Health <= 0.f)
 	{
@@ -451,7 +544,9 @@ void ACyberEnemyAIController::Die()
 	{
 		StateTreeComp->StopLogic(TEXT("Death")); // 行为全停（巡逻/追击/攻击全下岗）
 	}
-	UE_LOG(LogTemp, Warning, TEXT("[Death] %s 血量归零，播放死亡动画（冻末帧留尸 %.0fs 后销毁）"),
+	// 死亡方式由下方分支自述（死亡动画冻末帧 / 无动画布娃娃兜底）——主日志保持中性，
+	// 原"播放死亡动画"在无动画资产时与布娃娃兜底日志自相矛盾（12-22 哨兵死亡实锤双日志）
+	UE_LOG(LogTemp, Warning, TEXT("[Death] %s 血量归零（留尸 %.0fs 后销毁）"),
 		*GetNameSafe(GetPawn()), CorpseLifespanSeconds);
 
 	// 播死亡动画：非循环播完引擎自动冻末帧；Tick 的 bDead 分支不进跑动恢复，倒地姿势定格到底
@@ -478,7 +573,27 @@ void ACyberEnemyAIController::Die()
 	}
 	else
 	{
-		// 死亡动画没配（或皮不在）：直接以当前姿势进入留尸期
+		// 死亡动画没配（或皮不在）：布娃娃兜底（12-17 队友定稿——哨兵无死亡动画资产，ragdoll 倒地比定格自然）。
+		// 有 PhysicsAsset 才开物理模拟；胶囊碰撞顺手关掉防尸体挡路。留尸期照常 5s 销毁。
+		if (USkeletalMeshComponent* EnemyMesh = GetEnemyMesh())
+		{
+			if (EnemyMesh->GetPhysicsAsset())
+			{
+				EnemyMesh->SetCollisionProfileName(TEXT("Ragdoll"));
+				EnemyMesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+				EnemyMesh->SetAllBodiesSimulatePhysics(true);
+				EnemyMesh->WakeAllRigidBodies();
+				EnemyMesh->bBlendPhysics = true;
+				if (ACharacter* Char = Cast<ACharacter>(GetPawn()))
+				{
+					if (UCapsuleComponent* Capsule = Char->GetCapsuleComponent())
+					{
+						Capsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+					}
+				}
+				UE_LOG(LogTemp, Warning, TEXT("[Death] %s 无死亡动画，布娃娃倒地"), *GetNameSafe(GetPawn()));
+			}
+		}
 		CorpseRemaining = CorpseLifespanSeconds;
 	}
 }

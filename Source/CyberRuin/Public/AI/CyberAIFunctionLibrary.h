@@ -38,7 +38,7 @@ public:
 
 	/**
 	 * 审计官勾取臂偷取：反射读目标 Pawn 的 BP_InventoryComponent → 遍历 Items（ST_InventoryItem{ItemData,Quantity}）
-	 * 找总价值（DA_LootItemBase.Value × Quantity）最高的一件 → 调 RemoveItem 移除。返回被偷遗物名（空 = 目标没背包/背包空）。
+	 * 找总价值（DA_LootItemBase.Value × Quantity）最高的一件 → 调 RemoveItemSafe 安全移除。返回被偷遗物名（空 = 目标没背包/背包空）。
 	 */
 	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI")
 	static FName StealMostValuableItem(APawn* Target);

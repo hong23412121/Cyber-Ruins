@@ -28,18 +28,17 @@ struct CYBERRUIN_API FStateTreeAuditorAttackTaskInstanceData
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float BackhandRange = 480.f;
 
-	/** 反手冷却(s)：12-13 用户定稿 2.4→5→8——出招位 ~2.3s/个，5s 时反手每周期占 2 位把拳击饿死
-	 *（"三个上级全冷却"的拳击窗口每轮仅 ~0.4s 宽，出招位总刚好滑过去）；8s = 勾取臂1+AOE1+反手1+拳击1-2 */
+	/** 反手冷却(s)：12-13 定稿 8；12-22 用户定稿 8→5（boss 出招更密，接受拳击出场位被挤） */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float BackhandCooldown = 8.f;
+	float BackhandCooldown = 5.f;
 
 	/** AOE 出招距离(cm)：范围内群伤。12-13 用户定稿 640→900——压中距离风筝带（>900 才真安全） */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float AoeRange = 900.f;
 
-	/** AOE 冷却(s)：12-13 用户定稿 6→10——大招节流，近战轮招有戏份 */
+	/** AOE 冷却(s)：12-13 定稿 10；12-22 用户定稿 10→15（半径 2250 后大招更狠，节流加长） */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
-	float AoeCooldown = 10.f;
+	float AoeCooldown = 15.f;
 
 	/** 勾取臂出招距离(cm)：命中偷最贵遗物 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")

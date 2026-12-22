@@ -46,6 +46,11 @@ struct CYBERRUIN_API FStateTreeIsFarFromHomeConditionInstanceData
 	/** 距离阈值(cm)：哨兵 1500，裁决者资产里改 3000 */
 	UPROPERTY(EditAnywhere, Category = "Parameter")
 	float MaxDistance = 1500.f;
+
+	/** 取反（引擎内置条件同款）：true = 离家【不】过远才通过——12-17 漫游/待机兜底追击转换用，
+	 * 防 Leash 拉回漫游后兜底又立即拉回追杀的死循环（"进入追杀"连刷实锤） */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	bool bInvert = false;
 };
 
 /**
@@ -141,7 +146,8 @@ struct CYBERRUIN_API FStateTreeIsShieldBrokenConditionInstanceData
 
 /**
  * 护盾已破判断（方案 §11.4 裁决者）：读 AIC 的 bShieldBroken（Gameplay 层破盾时写入）。
- * 用于裁决者守盾警戒 → 追杀的事件转换门槛：盾没破看见也不追。
+ * 用于裁决者守盾警戒 → 追杀的转换门槛（配 HasTarget）：盾破 + 看见目标即追；
+ * 破盾时目标不在视野则留在守盾态保持破盾（不秒回岗重铸白送满盾），看见即追。
  */
 USTRUCT(Meta = (DisplayName = "护盾已破 (Is Shield Broken)", Category = "AI|Arbiter"))
 struct CYBERRUIN_API FStateTreeIsShieldBrokenCondition : public FStateTreeConditionBase
@@ -181,6 +187,38 @@ struct CYBERRUIN_API FStateTreeTargetInRangeCondition : public FStateTreeConditi
 	GENERATED_BODY()
 
 	using FInstanceDataType = FStateTreeTargetInRangeConditionInstanceData;
+
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+
+	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
+};
+
+/** 目标超出射程条件的实例数据 */
+USTRUCT()
+struct CYBERRUIN_API FStateTreeTargetBeyondRangeConditionInstanceData
+{
+	GENERATED_BODY()
+
+	/** 由 AI Schema 自动绑定的上下文 */
+	UPROPERTY(EditAnywhere, Category = "Context")
+	TObjectPtr<AAIController> AIController = nullptr;
+
+	/** 超出此距离才算"够不着"(cm)：裁决者守盾警戒 2400 = 开火射程，目标更远就转追杀逼近 */
+	UPROPERTY(EditAnywhere, Category = "Parameter")
+	float Range = 2400.f;
+};
+
+/**
+ * 目标超出射程判断（12-22 裁决者"够不着就追"）：CurrentTarget 非空且距本怪 > Range 才通过。
+ * 用于裁决者守盾警戒 → 追杀的逼近转换：目标可见但超出开火射程 = 站着够不着，转追杀拉近再打。
+ * 与 TargetInRange（≤ Range）互补：一个管"够得着就打"，一个管"够不着就追"。
+ */
+USTRUCT(Meta = (DisplayName = "目标超出射程 (Target Beyond Range)", Category = "AI|Combat"))
+struct CYBERRUIN_API FStateTreeTargetBeyondRangeCondition : public FStateTreeConditionBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FStateTreeTargetBeyondRangeConditionInstanceData;
 
 	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
 
