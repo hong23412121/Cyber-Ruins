@@ -105,6 +105,37 @@ public:
 	UPROPERTY(EditAnywhere, Category = "刷怪")
 	float SecondWaveDelay = 0.f;
 
+	// ---------- 战利品随机化 + 出生点保护（用户定稿） ----------
+	/** 是否每局随机重排宝箱/物资位置（并统一尺寸、补蓝辉光、清理地下二层宝箱） */
+	UPROPERTY(EditAnywhere, Category = "战利品")
+	bool bRandomizeLoot = true;
+
+	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理） */
+	UPROPERTY(EditAnywhere, Category = "战利品")
+	int32 TopLootCount = 8;
+
+	UPROPERTY(EditAnywhere, Category = "战利品")
+	int32 MidLootCount = 8;
+
+	/** 宝箱统一 Actor Scale：mesh 相对缩放 1.45 后约 115cm 高，0.8 => 约 92cm（主角身高 185cm 的一半） */
+	UPROPERTY(EditAnywhere, Category = "战利品")
+	float LootContainerScale = 0.8f;
+
+	/** 单个宝箱周围生成的怪物数量（用户定稿：1~2 只，不再密密麻麻） */
+	UPROPERTY(EditAnywhere, Category = "刷怪")
+	int32 MinEnemiesPerLoot = 1;
+
+	UPROPERTY(EditAnywhere, Category = "刷怪")
+	int32 MaxEnemiesPerLoot = 2;
+
+	/** 出生点安全半径(cm)：此范围内不刷怪、不放宝箱 */
+	UPROPERTY(EditAnywhere, Category = "刷怪")
+	float PlayerStartSafeRadius = 4000.f;
+
+	/** 宝箱之间最小间距(cm) */
+	UPROPERTY(EditAnywhere, Category = "战利品")
+	float MinLootSpacing = 1400.f;
+
 private:
 	/** 12-17 隔离测试（验收后删）：出生点旁固定刷 1 哨兵 + 1 故障体，验证可见/索敌/攻击链路 */
 	void DebugSpawnBesidePlayerStart();
@@ -114,6 +145,15 @@ private:
 
 	/** 收集层锚点：该层的战利品容器/物品位置（|Z-FloorZ|<2500） */
 	void CollectAnchors(float FloorZ, TArray<FVector>& OutContainers, TArray<FVector>& OutItems) const;
+
+	/** 每局随机重排战利品：统一尺寸/蓝辉光、地下二层禁箱、出生点安全距离、按层补箱 */
+	void RandomizeLoot();
+
+	/** 给宝箱附加淡蓝色柔和辉光（无阴影点光） */
+	void AttachBlueGlow(AActor* Container) const;
+
+	/** 取关卡玩家出生点（找不到返回 false） */
+	bool GetPlayerStartLocation(FVector& OutLoc) const;
 
 	/** 锚点数组周围取导航随机出生点（随机挑锚点→可达随机点→同层校验→投影校验→碰撞占位校验），
 	 * Radius=0 用 SpawnRadius；失败 false */

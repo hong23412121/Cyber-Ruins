@@ -3,9 +3,11 @@
 #include "AI/CyberAIFunctionLibrary.h"
 #include "AI/PatrolRouteComponent.h"
 #include "Components/CapsuleComponent.h"
+#include "Engine/PointLight.h"
 #include "Engine/TargetPoint.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
+#include "Components/PointLightComponent.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerStart.h"
 #include "NavigationSystem.h"
@@ -28,12 +30,17 @@ namespace
 		}
 	}
 
-	/** 层地板高度（12-16 探查实锤：顶层 6270 / 二层 -3662） */
+	/** 层地板高度（12-16 探查实锤：顶层 6270 / 二(地下一)层 -3662 / 地下二层 -20758） */
 	constexpr float TopFloorZ = 6270.f;
 	constexpr float MidFloorZ = -3662.f;
+	constexpr float BottomFloorZ = -20758.f;
 
 	/** 层归属判定容差：|ActorZ - 地板Z| < 此值算该层锚点 */
 	constexpr float LayerZTolerance = 2500.f;
+
+	/** 战利品锚点路径 */
+	const TCHAR* const LootContainerAssetPath = TEXT("/Game/XuTang/Items/BP_LootContainer.BP_LootContainer_C");
+	const TCHAR* const LootItemAssetPath = TEXT("/Game/XuTang/Items/BP_LootItem.BP_LootItem_C");
 
 	/** 大范围投影 + 常规校验：PlayerStart 悬空 11m（徐的摆放），默认投影搜索范围
 	 * （NavData DefaultQueryExtent，百 cm 级）够不着 1170cm 垂直差 → 先 2000cm 立方体投影到导航面再走 ValidateSpawnPoint */
@@ -81,6 +88,12 @@ void ACyberRandomEnemyDirector::BeginPlay()
 	{
 		DebugSpawnBesidePlayerStart();
 		return;
+	}
+
+	// ---------- 每局随机重排战利品（统一尺寸/蓝辉光/地下二层禁箱/出生点保护） ----------
+	if (bRandomizeLoot)
+	{
+		RandomizeLoot();
 	}
 
 	// ---------- 锚点收集（各层战利品位置，运行时找——徐挪箱子无需改配置） ----------
@@ -150,56 +163,42 @@ void ACyberRandomEnemyDirector::BeginPlay()
 		return true;
 	};
 
-	// ---------- 第一批：顶层 + 二层（哨兵记点延迟）+ 底层审计官 ----------
-	const int32 TopCount = FMath::RandRange(TopMinCount, TopMaxCount);
-	for (int32 i = 0; i < TopCount; ++i)
+	// ---------- 按宝箱布防（用户定稿：每个宝箱周围 1~2 只，不再密密麻麻） ----------
+	int32 TopSpawned = 0;
+	int32 MidSpawned = 0;
+	const auto SpawnAroundLoot = [&](const TArray<FVector>& Containers,
+		const TArray<ECyberSpawnerEnemy>& Pool, int32& OutCount)
 	{
-		ECyberSpawnerEnemy Type;
-		if (!TryDrawType(TopPool, Type))
+		for (const FVector& Chest : Containers)
 		{
-			break; // 池内预算全耗尽，本层收工
-		}
-		ConsumeBudget(Type);
-		FVector Point;
-		if (FindSpawnPoint(TopAnchors, Point))
-		{
-			SpawnEnemy(Type, Point);
-		}
-	}
-
-	const int32 MidCount = FMath::RandRange(MidMinCount, MidMaxCount);
-	for (int32 i = 0; i < MidCount; ++i)
-	{
-		ECyberSpawnerEnemy Type;
-		if (!TryDrawType(MidPool, Type))
-		{
-			break;
-		}
-		ConsumeBudget(Type);
-
-		FVector Point;
-		if (Type == ECyberSpawnerEnemy::Sentinel)
-		{
-			// 哨兵：第二批刷（先记出生点，巡逻点届时生成）
-			if (FindSpawnPoint(MidAnchors, Point))
+			const int32 Count = FMath::RandRange(MinEnemiesPerLoot, MaxEnemiesPerLoot);
+			for (int32 i = 0; i < Count; ++i)
 			{
-				PendingSentinelPoints.Add(Point);
+				ECyberSpawnerEnemy Type;
+				if (!TryDrawType(Pool, Type))
+				{
+					return; // 预算耗尽
+				}
+				ConsumeBudget(Type);
+				FVector Point;
+				if (Type == ECyberSpawnerEnemy::Sentinel)
+				{
+					// 哨兵：第二批刷（先记出生点，巡逻点届时生成）
+					if (FindSpawnPoint(TArray<FVector>{ Chest }, Point, 2200.f))
+					{
+						PendingSentinelPoints.Add(Point);
+					}
+				}
+				else if (FindSpawnPoint(TArray<FVector>{ Chest }, Point, Type == ECyberSpawnerEnemy::Arbiter ? 1600.f : 2200.f))
+				{
+					SpawnEnemy(Type, Point);
+				}
+				++OutCount;
 			}
 		}
-		else if (Type == ECyberSpawnerEnemy::Arbiter && MidContainers.Num() > 0)
-		{
-			// 裁决者守箱：随机挑一个二层宝箱旁刷（用户定稿"只在二层箱子附近"）
-			const FVector& Chest = MidContainers[FMath::RandRange(0, MidContainers.Num() - 1)];
-			if (FindSpawnPoint(TArray<FVector>{ Chest }, Point))
-			{
-				SpawnEnemy(Type, Point);
-			}
-		}
-		else if (FindSpawnPoint(MidAnchors, Point))
-		{
-			SpawnEnemy(Type, Point);
-		}
-	}
+	};
+	SpawnAroundLoot(TopContainers, TopPool, TopSpawned);
+	SpawnAroundLoot(MidContainers, MidPool, MidSpawned);
 
 	// ---------- 掠食者固定刷（12-22 用户定稿："掠食者不属于普通怪了"）——顶层/二层各 1 只 ----------
 	// relentless 追杀（锁定无视遮挡 + 距家 20000 放弃）在 AIC 层实现，BP_AIC_Predator 烘开
@@ -251,7 +250,7 @@ void ACyberRandomEnemyDirector::BeginPlay()
 		SpawnSentinelWave();
 	}
 	UE_LOG(LogTemp, Display, TEXT("[Director] 本局布防：顶层 %d / 二层 %d（哨兵 %d 第二批）/ 审计官 1"),
-		TopCount, MidCount, SentinelsToSpawn.Num());
+		TopSpawned, MidSpawned, SentinelsToSpawn.Num());
 }
 
 void ACyberRandomEnemyDirector::DebugSpawnBesidePlayerStart()
@@ -340,6 +339,204 @@ void ACyberRandomEnemyDirector::CollectAnchors(float FloorZ, TArray<FVector>& Ou
 	}
 }
 
+bool ACyberRandomEnemyDirector::GetPlayerStartLocation(FVector& OutLoc) const
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return false;
+	}
+	for (TActorIterator<APlayerStart> It(World); It; ++It)
+	{
+		OutLoc = It->GetActorLocation();
+		return true;
+	}
+	return false;
+}
+
+void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
+{
+	UWorld* World = GetWorld();
+	if (!World || !Container)
+	{
+		return;
+	}
+	// 已带蓝光则不重复附加
+	TArray<AActor*> Attached;
+	Container->GetAttachedActors(Attached);
+	for (const AActor* Child : Attached)
+	{
+		if (Child && Child->GetClass() == APointLight::StaticClass())
+		{
+			return;
+		}
+	}
+	const FVector GlowLoc = Container->GetActorLocation() + FVector(0.f, 0.f, 65.f);
+	APointLight* Light = World->SpawnActor<APointLight>(GlowLoc, FRotator::ZeroRotator);
+	if (!Light)
+	{
+		return;
+	}
+	Light->AttachToActor(Container, FAttachmentTransformRules::KeepWorldTransform);
+	Light->SetActorLabel(TEXT("LootBlueGlow"));
+	if (UPointLightComponent* LC = Light->FindComponentByClass<UPointLightComponent>())
+	{
+		LC->SetIntensity(3.0f);
+		LC->SetAttenuationRadius(420.f);
+		LC->SetLightColor(FLinearColor(0.22f, 0.62f, 1.0f));
+		LC->SetCastShadows(false);
+		LC->SetSourceRadius(30.f);
+	}
+}
+
+void ACyberRandomEnemyDirector::RandomizeLoot()
+{
+	UWorld* World = GetWorld();
+	UNavigationSystemV1* NavSys = World ? FNavigationSystem::GetCurrent<UNavigationSystemV1>(World) : nullptr;
+	UClass* ContainerClass = LoadObject<UClass>(nullptr, LootContainerAssetPath);
+	UClass* ItemClass = LoadObject<UClass>(nullptr, LootItemAssetPath);
+	if (!World || !NavSys || !ContainerClass || !ItemClass)
+	{
+		return;
+	}
+
+	FVector StartLoc;
+	const bool bHasStart = GetPlayerStartLocation(StartLoc);
+
+	// 1) 收集现有锚点（用于随机重排中心）与分层宝箱
+	TArray<FVector> TopCenters, MidCenters;
+	TArray<AActor*> TopBoxes, MidBoxes, BottomBoxes, Items;
+	for (TActorIterator<AActor> It(World, ContainerClass); It; ++It)
+	{
+		AActor* Box = *It;
+		const float Z = Box->GetActorLocation().Z;
+		if (FMath::Abs(Z - BottomFloorZ) < LayerZTolerance)
+		{
+			BottomBoxes.Add(Box);
+		}
+		else if (FMath::Abs(Z - TopFloorZ) < LayerZTolerance)
+		{
+			TopBoxes.Add(Box);
+			TopCenters.Add(Box->GetActorLocation());
+		}
+		else if (FMath::Abs(Z - MidFloorZ) < LayerZTolerance)
+		{
+			MidBoxes.Add(Box);
+			MidCenters.Add(Box->GetActorLocation());
+		}
+	}
+	for (TActorIterator<AActor> It(World, ItemClass); It; ++It)
+	{
+		AActor* Item = *It;
+		Items.Add(Item);
+		const float Z = Item->GetActorLocation().Z;
+		if (FMath::Abs(Z - TopFloorZ) < LayerZTolerance) TopCenters.Add(Item->GetActorLocation());
+		else if (FMath::Abs(Z - MidFloorZ) < LayerZTolerance) MidCenters.Add(Item->GetActorLocation());
+	}
+
+	// 2) 地下二层禁止宝箱
+	for (AActor* Box : BottomBoxes)
+	{
+		if (IsValid(Box)) Box->Destroy();
+	}
+
+	// 3) 顶层/二层补齐或裁剪宝箱数量
+	const auto AdjustBoxes = [&](TArray<AActor*>& Boxes, TArray<FVector>& Centers, int32 Target, float FloorZ)
+	{
+		while (Boxes.Num() > Target)
+		{
+			AActor* Extra = Boxes.Pop();
+			if (IsValid(Extra)) Extra->Destroy();
+		}
+		while (Boxes.Num() < Target)
+		{
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			AActor* Box = World->SpawnActor<AActor>(ContainerClass, FVector(0.f, 0.f, FloorZ), FRotator::ZeroRotator, Params);
+			if (!Box) break;
+			Boxes.Add(Box);
+			if (Centers.Num() > 0) Centers.Add(Centers[FMath::RandRange(0, Centers.Num() - 1)]);
+		}
+	};
+	AdjustBoxes(TopBoxes, TopCenters, TopLootCount, TopFloorZ);
+	AdjustBoxes(MidBoxes, MidCenters, MidLootCount, MidFloorZ);
+
+	// 4) 统一尺寸（主角身高 185cm 的一半 ≈ 92cm）+ 淡蓝辉光 + 每局随机重排
+	TArray<FVector> Placed;
+	const auto PlaceLoot = [&](AActor* Box, const TArray<FVector>& Centers, float FloorZ)
+	{
+		if (!IsValid(Box)) return;
+		Box->SetActorScale3D(FVector(LootContainerScale));
+		AttachBlueGlow(Box);
+		FVector Best = FVector::ZeroVector;
+		for (int32 Attempt = 0; Attempt < 48; ++Attempt)
+		{
+			const FVector Center = Centers.Num() > 0
+				? Centers[FMath::RandRange(0, Centers.Num() - 1)]
+				: FVector(0.f, 0.f, FloorZ);
+			const FVector Desired(
+				Center.X + FMath::RandRange(-5500.f, 5500.f),
+				Center.Y + FMath::RandRange(-5500.f, 5500.f),
+				FloorZ);
+			FNavLocation Proj;
+			if (!NavSys->ProjectPointToNavigation(Desired, Proj, FVector(2000.f, 2000.f, 2000.f)))
+			{
+				continue;
+			}
+			if (FMath::Abs(Proj.Location.Z - FloorZ) >= LayerZTolerance)
+			{
+				continue;
+			}
+			if (bHasStart && FVector::Dist2D(Proj.Location, StartLoc) < PlayerStartSafeRadius)
+			{
+				continue;
+			}
+			bool bTooClose = false;
+			for (const FVector& P : Placed)
+			{
+				if (FVector::Dist2D(P, Proj.Location) < MinLootSpacing)
+				{
+					bTooClose = true;
+					break;
+				}
+			}
+			if (bTooClose) continue;
+			const FVector CheckCenter = Proj.Location + FVector(0.f, 0.f, 60.f);
+			if (World->OverlapBlockingTestByChannel(CheckCenter, FQuat::Identity, ECC_Pawn,
+				FCollisionShape::MakeSphere(70.f)))
+			{
+				continue;
+			}
+			Best = Proj.Location;
+			break;
+		}
+		if (!Best.IsZero())
+		{
+			Box->SetActorLocation(Best + FVector(0.f, 0.f, 10.f));
+			Placed.Add(Best);
+		}
+	};
+	for (AActor* Box : TopBoxes) PlaceLoot(Box, TopCenters, TopFloorZ);
+	for (AActor* Box : MidBoxes) PlaceLoot(Box, MidCenters, MidFloorZ);
+
+	// 5) 顶层散落物资避开出生点安全圈
+	for (AActor* Item : Items)
+	{
+		if (!IsValid(Item)) continue;
+		const FVector Loc = Item->GetActorLocation();
+		if (bHasStart && FMath::Abs(Loc.Z - TopFloorZ) < LayerZTolerance
+			&& FVector::Dist2D(Loc, StartLoc) < PlayerStartSafeRadius)
+		{
+			FVector Dir = Loc - StartLoc;
+			Dir.Z = 0.f;
+			if (Dir.IsNearlyZero()) Dir = FVector(1.f, 0.f, 0.f);
+			Item->SetActorLocation(StartLoc + Dir.GetSafeNormal() * (PlayerStartSafeRadius + 600.f));
+		}
+	}
+	UE_LOG(LogTemp, Display, TEXT("[Director] 战利品随机化：顶层 %d 箱 / 二层 %d 箱 / 地下二层宝箱 %d 已清空"),
+		TopBoxes.Num(), MidBoxes.Num(), BottomBoxes.Num());
+}
+
 bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, FVector& OutPoint, float Radius) const
 {
 	if (Anchors.Num() <= 0)
@@ -356,6 +553,9 @@ bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, F
 
 	// Radius=0 用贴箱半径（裁决者守箱）；池怪/掠食者传 FloorSpreadRadius 全层散布
 	const float UseRadius = Radius > 0.f ? Radius : SpawnRadius;
+
+	FVector StartLoc;
+	const bool bHasStart = GetPlayerStartLocation(StartLoc);
 
 	// 随机挑锚点 → 周围导航可达随机点 → 同层校验 → 投影校验 → 碰撞占位校验。
 	// 同层校验（12-22 修，恢复随机布防前必修）：GetRandomReachablePointInRadius 沿导航多边形 BFS 扩展，
@@ -374,6 +574,11 @@ bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, F
 			FVector Validated;
 			if (UCyberAIFunctionLibrary::ValidateSpawnPoint(this, RandomPoint.Location, Validated))
 			{
+				// 出生点安全半径：不让怪物蹲守主角出生点
+				if (bHasStart && FVector::Dist2D(Validated, StartLoc) < PlayerStartSafeRadius)
+				{
+					continue;
+				}
 				// 碰撞占位校验（12-22 用户要求"不要生成在碰撞体里"）：标准敌胶囊扫掠——
 				// 被静态物/箱子/先刷的怪挡住就弃点重试；逐只顺序生成 → 后刷的自动避开先刷的
 				const FVector CapsuleCenter = Validated + FVector(0.f, 0.f, 330.f);
