@@ -117,9 +117,9 @@ public:
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	int32 MidLootCount = 8;
 
-	/** 宝箱统一 Actor Scale：mesh 相对缩放 1.45 后约 115cm 高，0.8 => 约 92cm（主角身高 185cm 的一半） */
+	/** 宝箱统一 Actor Scale：mesh 本体 100×99×58cm、组件相对缩放 1.45，1.1 => 约 160×159×92cm（游戏内正常装备箱尺寸，约主角身高一半） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	float LootContainerScale = 0.8f;
+	float LootContainerScale = 1.1f;
 
 	/** 单个宝箱周围生成的怪物数量（用户定稿：1~2 只，不再密密麻麻） */
 	UPROPERTY(EditAnywhere, Category = "刷怪")

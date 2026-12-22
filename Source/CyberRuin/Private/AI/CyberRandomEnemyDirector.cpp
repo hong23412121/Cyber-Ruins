@@ -381,8 +381,8 @@ void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
 	Light->SetActorLabel(TEXT("LootBlueGlow"));
 	if (UPointLightComponent* LC = Light->FindComponentByClass<UPointLightComponent>())
 	{
-		LC->SetIntensity(3.0f);
-		LC->SetAttenuationRadius(420.f);
+		LC->SetIntensity(3.5f);
+		LC->SetAttenuationRadius(520.f);
 		LC->SetLightColor(FLinearColor(0.22f, 0.62f, 1.0f));
 		LC->SetCastShadows(false);
 		LC->SetSourceRadius(30.f);
@@ -402,6 +402,22 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 
 	FVector StartLoc;
 	const bool bHasStart = GetPlayerStartLocation(StartLoc);
+
+	// 0) 清理地图残留的红色信标柱/球（R9_Beacon_Pole*/Ball*，旧布防标记，随机重排后会变成孤立红柱）
+	int32 RemovedBeacons = 0;
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		AActor* A = *It;
+		if (A && A->GetActorLabel().StartsWith(TEXT("R9_Beacon_")))
+		{
+			A->Destroy();
+			++RemovedBeacons;
+		}
+	}
+	if (RemovedBeacons > 0)
+	{
+		UE_LOG(LogTemp, Display, TEXT("[Director] 已清理 %d 个残留红色信标柱/球"), RemovedBeacons);
+	}
 
 	// 1) 收集现有锚点（用于随机重排中心）与分层宝箱
 	TArray<FVector> TopCenters, MidCenters;
@@ -461,7 +477,7 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 	AdjustBoxes(TopBoxes, TopCenters, TopLootCount, TopFloorZ);
 	AdjustBoxes(MidBoxes, MidCenters, MidLootCount, MidFloorZ);
 
-	// 4) 统一尺寸（主角身高 185cm 的一半 ≈ 92cm）+ 淡蓝辉光 + 每局随机重排
+	// 4) 统一尺寸（约 160×159×92cm，游戏内正常装备箱大小）+ 淡蓝辉光 + 每局随机重排
 	TArray<FVector> Placed;
 	const auto PlaceLoot = [&](AActor* Box, const TArray<FVector>& Centers, float FloorZ)
 	{
