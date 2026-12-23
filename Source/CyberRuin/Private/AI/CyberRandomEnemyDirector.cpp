@@ -141,9 +141,9 @@ void ACyberRandomEnemyDirector::RunDirector()
 	UE_LOG(LogTemp, Display, TEXT("[Director] 锚点：顶层 %d（箱 %d）/ 二层 %d（箱 %d）"),
 		TopAnchors.Num(), TopContainers.Num(), MidAnchors.Num(), MidContainers.Num());
 
-	// ---------- 类型预算（12-22 用户定稿：故障体互殴清场实锤"所有怪没等主角打先被故障体打死"后控量）----------
+	// ---------- 类型预算（12-23 用户定稿：合计 600 = 200 箱 × 3 只把守怪上界）----------
 	// 抽到预算耗尽的类型 → 换池内还有预算的；池内全耗尽 → 本层提前收工。
-	// 预算合计 63 = 普通怪总数（顶层 24 + 二层 39），裁决者预算沿用 MaxArbiterPerMatch。
+	// 故障体预算压到 120 以内，防互殴清场（"所有怪没等主角打先被故障体打死"）。
 	int32 GlitchLeft = GlitchBudget;
 	int32 SwarmLeft = SwarmBudget;
 	int32 SentinelLeft = SentinelBudget;
@@ -199,18 +199,28 @@ void ACyberRandomEnemyDirector::RunDirector()
 		return true;
 	};
 
-	// ---------- 按宝箱布防（用户定稿：每个宝箱周围 1~2 只，不再密密麻麻） ----------
+	// ---------- 按宝箱布防（12-23 用户定稿：每个宝箱周围 2~3 只把守怪） ----------
 	int32 TopSpawned = 0;
 	int32 MidSpawned = 0;
+	int32 FailedPoints = 0;
 	const auto SpawnAroundLoot = [&](const TArray<FVector>& Containers,
 		const TArray<ECyberSpawnerEnemy>& Pool, int32& OutCount)
 	{
-		// 110 箱但怪物预算 63：洗牌后分配，让带怪的箱子随机摊开全图，不集中在一批箱子上
+		// 洗牌后逐箱分配，保证每只箱子都有 2~3 只把守怪，不集中在一批箱子上
 		TArray<FVector> Shuffled = Containers;
 		for (int32 i = Shuffled.Num() - 1; i > 0; --i)
 		{
 			Shuffled.Swap(i, FMath::RandRange(0, i));
 		}
+		// 贴箱采样 + 拥挤区兜底（放大半径并加倍重试），保证每箱 2~3 只把守怪尽量不漏
+		const auto FindGuardPoint = [&](const FVector& Chest, float Radius, FVector& OutPoint) -> bool
+		{
+			if (FindSpawnPoint(TArray<FVector>{ Chest }, OutPoint, Radius, SpawnAttempts))
+			{
+				return true;
+			}
+			return FindSpawnPoint(TArray<FVector>{ Chest }, OutPoint, Radius * 1.8f, SpawnAttempts * 2);
+		};
 		for (const FVector& Chest : Shuffled)
 		{
 			const int32 Count = FMath::RandRange(MinEnemiesPerLoot, MaxEnemiesPerLoot);
@@ -226,16 +236,31 @@ void ACyberRandomEnemyDirector::RunDirector()
 				if (Type == ECyberSpawnerEnemy::Sentinel)
 				{
 					// 哨兵：第二批刷（先记出生点，巡逻点届时生成）
-					if (FindSpawnPoint(TArray<FVector>{ Chest }, Point, 2200.f))
+					if (FindGuardPoint(Chest, 1500.f, Point))
 					{
 						PendingSentinelPoints.Add(Point);
+						++OutCount;
+					}
+					else
+					{
+						++FailedPoints;
 					}
 				}
-				else if (FindSpawnPoint(TArray<FVector>{ Chest }, Point, Type == ECyberSpawnerEnemy::Arbiter ? 1600.f : 2200.f))
+				else if (FindGuardPoint(Chest, Type == ECyberSpawnerEnemy::Arbiter ? 1200.f : 1500.f, Point))
 				{
-					SpawnEnemy(Type, Point);
+					if (SpawnEnemy(Type, Point))
+					{
+						++OutCount;
+					}
+					else
+					{
+						++FailedPoints;
+					}
 				}
-				++OutCount;
+				else
+				{
+					++FailedPoints;
+				}
 			}
 		}
 	};
@@ -291,8 +316,8 @@ void ACyberRandomEnemyDirector::RunDirector()
 	{
 		SpawnSentinelWave();
 	}
-	UE_LOG(LogTemp, Display, TEXT("[Director] 本局布防：顶层 %d / 二层 %d（哨兵 %d 第二批）/ 审计官 1，耗时 %.2fs"),
-		TopSpawned, MidSpawned, SentinelsToSpawn.Num(), FPlatformTime::Seconds() - T0);
+	UE_LOG(LogTemp, Display, TEXT("[Director] 本局布防：顶层把守 %d / 二层把守 %d（哨兵 %d 第二批）/ 失败点 %d / 掠食者 2 / 审计官 1，耗时 %.2fs"),
+		TopSpawned, MidSpawned, SentinelsToSpawn.Num(), FailedPoints, FPlatformTime::Seconds() - T0);
 }
 
 void ACyberRandomEnemyDirector::DebugSpawnBesidePlayerStart()
@@ -734,7 +759,7 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 		TopBoxes.Num(), MidBoxes.Num(), TopBoxes.Num() + MidBoxes.Num(), BottomBoxes.Num());
 }
 
-bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, FVector& OutPoint, float Radius) const
+bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, FVector& OutPoint, float Radius, int32 MaxAttempts) const
 {
 	if (Anchors.Num() <= 0)
 	{
@@ -750,6 +775,7 @@ bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, F
 
 	// Radius=0 用贴箱半径（裁决者守箱）；池怪/掠食者传 FloorSpreadRadius 全层散布
 	const float UseRadius = Radius > 0.f ? Radius : SpawnRadius;
+	const int32 Attempts = MaxAttempts > 0 ? MaxAttempts : SpawnAttempts;
 
 	FVector StartLoc;
 	const bool bHasStart = GetPlayerStartLocation(StartLoc);
@@ -758,7 +784,7 @@ bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, F
 	// 同层校验（12-22 修，恢复随机布防前必修）：GetRandomReachablePointInRadius 沿导航多边形 BFS 扩展，
 	// 半径只算水平距离不管 Z，经楼梯能爬到别的楼层——蜂群（二层锚点抽到）刷在顶层实锤。
 	// 可达 ≠ 同层：|点Z-锚点Z| ≥ LayerZTolerance(2500) 判跨层弃点重试（层间距 ~9900/17100，同层抖动几百内）。
-	for (int32 Attempt = 0; Attempt < SpawnAttempts; ++Attempt)
+	for (int32 Attempt = 0; Attempt < Attempts; ++Attempt)
 	{
 		const FVector& Anchor = Anchors[FMath::RandRange(0, Anchors.Num() - 1)];
 		FNavLocation RandomPoint;
@@ -788,6 +814,42 @@ bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, F
 				return true;
 			}
 		}
+	}
+
+	// 导航块未加载兜底：向下射线找锚点周围本层地板（与战利品布点同款），
+	// 保证 200 箱×2~3 只把守怪全部落位，不因 World Partition 局部导航缺失而漏刷。
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(GuardFloorTrace), false);
+	for (int32 Attempt = 0; Attempt < Attempts; ++Attempt)
+	{
+		const FVector& Anchor = Anchors[FMath::RandRange(0, Anchors.Num() - 1)];
+		const float Angle = FMath::FRandRange(0.f, 2.f * PI);
+		const float Dist = FMath::FRandRange(350.f, UseRadius);
+		const float X = Anchor.X + FMath::Cos(Angle) * Dist;
+		const float Y = Anchor.Y + FMath::Sin(Angle) * Dist;
+		FHitResult Hit;
+		if (!World->LineTraceSingleByChannel(Hit,
+			FVector(X, Y, Anchor.Z + 2500.f), FVector(X, Y, Anchor.Z - 2500.f),
+			ECC_WorldStatic, TraceParams) || !Hit.bBlockingHit || Hit.ImpactNormal.Z < 0.6f)
+		{
+			continue;
+		}
+		// 与锚点同层同高（±150cm，排除箱顶 ~418cm）
+		if (FMath::Abs(Hit.ImpactPoint.Z - Anchor.Z) >= 150.f)
+		{
+			continue;
+		}
+		if (bHasStart && FVector::Dist2D(Hit.ImpactPoint, StartLoc) < PlayerStartSafeRadius)
+		{
+			continue;
+		}
+		const FVector CapsuleCenter = Hit.ImpactPoint + FVector(0.f, 0.f, 330.f);
+		if (World->OverlapBlockingTestByChannel(CapsuleCenter, FQuat::Identity, ECC_Pawn,
+			FCollisionShape::MakeCapsule(130.f, 330.f)))
+		{
+			continue;
+		}
+		OutPoint = Hit.ImpactPoint;
+		return true;
 	}
 	return false;
 }
@@ -864,6 +926,8 @@ void ACyberRandomEnemyDirector::BuildPatrolRoute(APawn* SentinelPawn) const
 	// 独立巡逻点（用户定稿 ≥3 个）：哨兵周围 4~12m 环带导航随机点，两两间距校验（方案 §3.4）。
 	// 手动填 Points（非空 → 组件的自动抓取不触发，保证哨兵间路线互不混点）
 	TArray<FVector> Candidates;
+	// 先清空：运行时新刷哨兵的组件可能已自动抓取全场 TargetPoint，避免各哨兵巡逻点互相累积
+	Route->Points.Reset();
 	for (int32 i = 0; i < SentinelPatrolPointCount; ++i)
 	{
 		for (int32 Attempt = 0; Attempt < 10; ++Attempt)

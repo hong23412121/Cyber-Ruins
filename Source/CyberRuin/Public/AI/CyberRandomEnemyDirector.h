@@ -59,22 +59,22 @@ public:
 	UPROPERTY(EditAnywhere, Category = "刷怪|二层")
 	TArray<ECyberSpawnerEnemy> MidPool;
 
-	/** 裁决者每局上限（守箱 BOSS，12-22 用户定稿 3；预算耗尽再抽到换池内其他怪） */
+	/** 裁决者每局上限（守箱 BOSS，12-23 随 200 箱×2~3 怪提升到 80） */
 	UPROPERTY(EditAnywhere, Category = "刷怪|二层")
-	int32 MaxArbiterPerMatch = 3;
+	int32 MaxArbiterPerMatch = 80;
 
-	// ---------- 类型预算（全局，12-22 用户定稿：合计 63 = 普通怪总数） ----------
+	// ---------- 类型预算（全局，12-23 用户定稿：合计 600 = 200 箱 × 3 怪上界） ----------
 	/** 故障体全局预算：互殴清场实锤（"所有怪没等主角打先被故障体打死"）后控量 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 GlitchBudget = 15;
+	int32 GlitchBudget = 120;
 
 	/** 蜂群全局预算（坨） */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 SwarmBudget = 15;
+	int32 SwarmBudget = 100;
 
 	/** 哨兵全局预算 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 SentinelBudget = 30;
+	int32 SentinelBudget = 300;
 
 	// ---------- 底层 ----------
 	/** 审计官出生点（12-22 用户定稿第三层中心；运行时大范围投影导航贴地） */
@@ -110,23 +110,23 @@ public:
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	bool bRandomizeLoot = true;
 
-	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理；12-23 提到 55/55=110 保证每局至少 100 箱） */
+	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理；12-23 用户定稿 100/100=200 箱） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 TopLootCount = 55;
+	int32 TopLootCount = 100;
 
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 MidLootCount = 55;
+	int32 MidLootCount = 100;
 
 	/** 宝箱统一 Actor Scale：主角实际缩放 4 倍（身高约 720cm），5.0 => 可见网格约 725×719×418cm（高度到角色胯骨/腰线） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	float LootContainerScale = 5.0f;
 
-	/** 单个宝箱周围生成的怪物数量（12-23 宝箱扩到 110 个，怪物预算仍为 63 且随机摊到箱子上，保持低密度） */
+	/** 单个宝箱周围把守怪物数量（12-23 用户定稿：每箱 2~3 只） */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 MinEnemiesPerLoot = 1;
+	int32 MinEnemiesPerLoot = 2;
 
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 MaxEnemiesPerLoot = 1;
+	int32 MaxEnemiesPerLoot = 3;
 
 	/** 出生点安全半径(cm)：此范围内不刷怪、不放宝箱 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
@@ -164,7 +164,7 @@ private:
 
 	/** 锚点数组周围取导航随机出生点（随机挑锚点→可达随机点→同层校验→投影校验→碰撞占位校验），
 	 * Radius=0 用 SpawnRadius；失败 false */
-	bool FindSpawnPoint(const TArray<FVector>& Anchors, FVector& OutPoint, float Radius = 0.f) const;
+	bool FindSpawnPoint(const TArray<FVector>& Anchors, FVector& OutPoint, float Radius = 0.f, int32 MaxAttempts = 0) const;
 
 	/** 刷一只怪在指定点（掠食者全局上限内校验），失败 nullptr */
 	AActor* SpawnEnemy(ECyberSpawnerEnemy Type, const FVector& Point) const;
