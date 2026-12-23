@@ -379,7 +379,10 @@ void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
 		return;
 	}
 	Light->AttachToActor(Container, FAttachmentTransformRules::KeepWorldTransform);
+	Light->Tags.Add(FName(TEXT("LootBlueGlow")));
+#if WITH_EDITOR
 	Light->SetActorLabel(TEXT("LootBlueGlow"));
+#endif
 	if (UPointLightComponent* LC = Light->FindComponentByClass<UPointLightComponent>())
 	{
 		LC->SetIntensity(8.0f);
@@ -409,7 +412,15 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 	for (TActorIterator<AActor> It(World); It; ++It)
 	{
 		AActor* A = *It;
-		if (A && A->GetActorLabel().StartsWith(TEXT("R9_Beacon_")))
+		if (!A) continue;
+		bool bIsBeacon = A->GetName().StartsWith(TEXT("R9_Beacon_"));
+#if WITH_EDITOR
+		if (!bIsBeacon)
+		{
+			bIsBeacon = A->GetActorLabel().StartsWith(TEXT("R9_Beacon_"));
+		}
+#endif
+		if (bIsBeacon)
 		{
 			A->Destroy();
 			++RemovedBeacons;
