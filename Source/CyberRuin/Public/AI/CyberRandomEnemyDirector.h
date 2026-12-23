@@ -110,18 +110,18 @@ public:
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	bool bRandomizeLoot = true;
 
-	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理；12-23 扩到 18/18 覆盖全图） */
+	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理；12-23 提到 55/55=110 保证每局至少 100 箱） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 TopLootCount = 18;
+	int32 TopLootCount = 55;
 
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 MidLootCount = 18;
+	int32 MidLootCount = 55;
 
 	/** 宝箱统一 Actor Scale：主角实际缩放 4 倍（身高约 720cm），5.0 => 可见网格约 725×719×418cm（高度到角色胯骨/腰线） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	float LootContainerScale = 5.0f;
 
-	/** 单个宝箱周围生成的怪物数量（12-23 宝箱扩到 36 个覆盖全图，每箱固定 1 只保持低密度） */
+	/** 单个宝箱周围生成的怪物数量（12-23 宝箱扩到 110 个，怪物预算仍为 63 且随机摊到箱子上，保持低密度） */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
 	int32 MinEnemiesPerLoot = 1;
 
@@ -132,9 +132,9 @@ public:
 	UPROPERTY(EditAnywhere, Category = "刷怪")
 	float PlayerStartSafeRadius = 4000.f;
 
-	/** 宝箱之间最小间距(cm)：12-23 全图最远点采样，50m 保证分散覆盖 */
+	/** 宝箱之间最小间距(cm)：箱子可见宽约 7.2m，9m 硬约束防重叠；候选不足时逐档放宽保底箱数 */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	float MinLootSpacing = 5000.f;
+	float MinLootSpacing = 900.f;
 
 	/** 进图后延迟启动布防(s)：让 LoadMap 先完成，避免导航/布防阻塞切图 */
 	UPROPERTY(EditAnywhere, Category = "战利品")

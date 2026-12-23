@@ -205,7 +205,13 @@ void ACyberRandomEnemyDirector::RunDirector()
 	const auto SpawnAroundLoot = [&](const TArray<FVector>& Containers,
 		const TArray<ECyberSpawnerEnemy>& Pool, int32& OutCount)
 	{
-		for (const FVector& Chest : Containers)
+		// 110 箱但怪物预算 63：洗牌后分配，让带怪的箱子随机摊开全图，不集中在一批箱子上
+		TArray<FVector> Shuffled = Containers;
+		for (int32 i = Shuffled.Num() - 1; i > 0; --i)
+		{
+			Shuffled.Swap(i, FMath::RandRange(0, i));
+		}
+		for (const FVector& Chest : Shuffled)
 		{
 			const int32 Count = FMath::RandRange(MinEnemiesPerLoot, MaxEnemiesPerLoot);
 			for (int32 i = 0; i < Count; ++i)
@@ -602,36 +608,57 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 		if (Target <= 0) return;
 
 		TArray<FVector> Candidates;
-		constexpr int32 Grid = 20;
+		int32 RejProj = 0, RejLayer = 0, RejStart = 0, RejOverlap = 0;
+		constexpr int32 Grid = 40;
 		const float StepX = (NavMax.X - NavMin.X) / Grid;
 		const float StepY = (NavMax.Y - NavMin.Y) / Grid;
+		// World Partition 运行时只加载出生点附近导航块，ProjectPointToNavigation 大面积失败；
+		// 改用向下射线找本层地板（忽略宝箱自身），再抬高碰撞球做占位校验，全图可靠布点。
+		FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(LootFloorTrace), false);
+		for (AActor* B : Boxes)
+		{
+			if (IsValid(B)) TraceParams.AddIgnoredActor(B);
+		}
+		const auto IsValidLootSpot = [&](const FVector& Desired, FVector& OutSpot) -> bool
+		{
+			FHitResult Hit;
+			if (!World->LineTraceSingleByChannel(Hit,
+				FVector(Desired.X, Desired.Y, FloorZ + 2500.f),
+				FVector(Desired.X, Desired.Y, FloorZ - 2500.f),
+				ECC_WorldStatic, TraceParams) || !Hit.bBlockingHit || Hit.ImpactNormal.Z < 0.6f)
+			{
+				++RejProj; return false;
+			}
+			if (FMath::Abs(Hit.ImpactPoint.Z - FloorZ) >= LayerZTolerance) { ++RejLayer; return false; } // 同层，禁止地下二层/跨层
+			if (bHasStart && FVector::Dist2D(Hit.ImpactPoint, StartLoc) < PlayerStartSafeRadius) { ++RejStart; return false; }
+			// 球心抬高 350cm、半径 280cm：底沿离地 70cm，不碰地板但能挡住墙/障碍/其他箱子
+			if (World->OverlapBlockingTestByChannel(Hit.ImpactPoint + FVector(0.f, 0.f, 350.f), FQuat::Identity,
+				ECC_Pawn, FCollisionShape::MakeSphere(280.f))) { ++RejOverlap; return false; }
+			OutSpot = Hit.ImpactPoint;
+			return true;
+		};
 		for (int32 gx = 0; gx < Grid; ++gx)
 		{
 			for (int32 gy = 0; gy < Grid; ++gy)
 			{
 				const FVector Desired(
-					NavMin.X + StepX * (gx + FMath::FRandRange(0.15f, 0.85f)),
-					NavMin.Y + StepY * (gy + FMath::FRandRange(0.15f, 0.85f)),
+					NavMin.X + StepX * (gx + FMath::FRandRange(0.1f, 0.9f)),
+					NavMin.Y + StepY * (gy + FMath::FRandRange(0.1f, 0.9f)),
 					FloorZ);
-				FNavLocation Proj;
-				if (!NavSys->ProjectPointToNavigation(Desired, Proj, FVector(2500.f, 2500.f, 2500.f))) continue;
-				if (FMath::Abs(Proj.Location.Z - FloorZ) >= LayerZTolerance) continue;
-				if (bHasStart && FVector::Dist2D(Proj.Location, StartLoc) < PlayerStartSafeRadius) continue;
-				if (World->OverlapBlockingTestByChannel(Proj.Location + FVector(0.f, 0.f, 200.f), FQuat::Identity,
-					ECC_Pawn, FCollisionShape::MakeSphere(300.f))) continue;
-				Candidates.Add(Proj.Location);
+				FVector Spot;
+				if (IsValidLootSpot(Desired, Spot)) Candidates.Add(Spot);
 			}
 		}
-		// 网格采样不足时全范围随机补候选
-		for (int32 Attempt = 0; Candidates.Num() < Target && Attempt < 200; ++Attempt)
+		// 网格采样不足 Target*2 时全范围随机补候选（含完整碰撞校验）
+		for (int32 Attempt = 0; Candidates.Num() < Target * 2 && Attempt < 2500; ++Attempt)
 		{
 			const FVector Desired(FMath::FRandRange(NavMin.X, NavMax.X), FMath::FRandRange(NavMin.Y, NavMax.Y), FloorZ);
-			FNavLocation Proj;
-			if (!NavSys->ProjectPointToNavigation(Desired, Proj, FVector(2500.f, 2500.f, 2500.f))) continue;
-			if (FMath::Abs(Proj.Location.Z - FloorZ) >= LayerZTolerance) continue;
-			if (bHasStart && FVector::Dist2D(Proj.Location, StartLoc) < PlayerStartSafeRadius) continue;
-			Candidates.Add(Proj.Location);
+			FVector Spot;
+			if (IsValidLootSpot(Desired, Spot)) Candidates.Add(Spot);
 		}
+		UE_LOG(LogTemp, Display, TEXT("[Director] 战利品层 Z=%.0f 候选 %d（拒绝：射线 %d / 跨层 %d / 出生点 %d / 碰撞 %d），NavMin=%s NavMax=%s"),
+			FloorZ, Candidates.Num(), RejProj, RejLayer, RejStart, RejOverlap,
+			*NavMin.ToCompactString(), *NavMax.ToCompactString());
 		if (Candidates.Num() <= 0)
 		{
 			UE_LOG(LogTemp, Warning, TEXT("[Director] 战利品层 Z=%.0f 无有效导航候选点，保留原位"), FloorZ);
@@ -639,35 +666,57 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 			return;
 		}
 
-		// 最远点贪心：首点随机，后续选“到已选点最小距离”最大的候选（扰动保证每局不同）
-		TArray<FVector> Selected;
-		Selected.Add(Candidates[FMath::RandRange(0, Candidates.Num() - 1)]);
-		while (Selected.Num() < Target)
+		// 最远点贪心：首点随机，后续选“到已选点最小距离”最大的候选（扰动保证每局不同）。
+		// 先按 MinLootSpacing 硬约束防箱子重叠，不足目标时逐档放宽并保留覆盖最好的一轮。
+		TArray<FVector> BestSelected;
+		float Spacing = FMath::Max(50.f, MinLootSpacing);
+		for (int32 Relax = 0; Relax < 6 && BestSelected.Num() < Target; ++Relax, Spacing = FMath::Max(50.f, Spacing * 0.6f))
 		{
-			int32 BestIdx = -1;
-			float BestScore = -1.f;
-			for (int32 i = 0; i < Candidates.Num(); ++i)
+			TArray<FVector> Selected;
+			Selected.Add(Candidates[FMath::RandRange(0, Candidates.Num() - 1)]);
+			while (Selected.Num() < Target)
 			{
-				const FVector& C = Candidates[i];
-				bool bDuplicate = false;
-				float MinD = FLT_MAX;
-				for (const FVector& S : Selected)
+				int32 BestIdx = -1;
+				float BestScore = -1.f;
+				for (int32 i = 0; i < Candidates.Num(); ++i)
 				{
-					const float D = FVector::Dist2D(C, S);
-					if (D < 50.f) { bDuplicate = true; break; }
-					MinD = FMath::Min(MinD, D);
+					const FVector& C = Candidates[i];
+					float MinD = FLT_MAX;
+					for (const FVector& S : Selected)
+					{
+						const float D = FVector::Dist2D(C, S);
+						if (D < Spacing) { MinD = -1.f; break; }
+						MinD = FMath::Min(MinD, D);
+					}
+					if (MinD < 0.f) continue;
+					const float Score = MinD * FMath::FRandRange(0.85f, 1.15f);
+					if (Score > BestScore) { BestScore = Score; BestIdx = i; }
 				}
-				if (bDuplicate) continue;
-				const float Score = MinD * FMath::FRandRange(0.85f, 1.15f);
-				if (Score > BestScore) { BestScore = Score; BestIdx = i; }
+				if (BestIdx < 0) break;
+				Selected.Add(Candidates[BestIdx]);
 			}
-			if (BestIdx < 0) break;
-			Selected.Add(Candidates[BestIdx]);
+			if (Selected.Num() > BestSelected.Num()) BestSelected = Selected;
 		}
+		const TArray<FVector>& Selected = BestSelected;
 
-		for (int32 i = 0; i < Target && i < Selected.Num(); ++i)
+		for (int32 i = 0; i < Target; ++i)
 		{
-			Boxes[i]->SetActorLocation(Selected[i] + FVector(0.f, 0.f, 10.f));
+			FVector Spot;
+			if (i < Selected.Num())
+			{
+				Spot = Selected[i];
+			}
+			else if (Selected.Num() > 0)
+			{
+				// 候选点不足时在已选点附近补位，保证全部箱子统一尺寸与蓝光，不留在原点
+				const FVector& Base = Selected[i % Selected.Num()];
+				Spot = Base + FVector(FMath::FRandRange(-400.f, 400.f), FMath::FRandRange(-400.f, 400.f), 0.f);
+			}
+			else
+			{
+				continue;
+			}
+			Boxes[i]->SetActorLocation(Spot + FVector(0.f, 0.f, 10.f));
 			NormalizeBox(Boxes[i]);
 		}
 		float MinX = FLT_MAX, MaxX = -FLT_MAX, MinY = FLT_MAX, MaxY = -FLT_MAX;
@@ -681,8 +730,8 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 	};
 	PlaceLoot(TopBoxes, TopFloorZ);
 	PlaceLoot(MidBoxes, MidFloorZ);
-	UE_LOG(LogTemp, Display, TEXT("[Director] 战利品随机化：顶层 %d 箱 / 二层 %d 箱 / 地下二层宝箱 %d 已清空"),
-		TopBoxes.Num(), MidBoxes.Num(), BottomBoxes.Num());
+	UE_LOG(LogTemp, Display, TEXT("[Director] 战利品随机化：顶层 %d 箱 / 二层 %d 箱 / 合计 %d 箱 / 地下二层宝箱 %d 已清空"),
+		TopBoxes.Num(), MidBoxes.Num(), TopBoxes.Num() + MidBoxes.Num(), BottomBoxes.Num());
 }
 
 bool ACyberRandomEnemyDirector::FindSpawnPoint(const TArray<FVector>& Anchors, FVector& OutPoint, float Radius) const
