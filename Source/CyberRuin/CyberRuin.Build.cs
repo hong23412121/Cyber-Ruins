@@ -19,5 +19,11 @@ public class CyberRuin : ModuleRules
 			"StateTreeModule",       // UStateTree 资产类型 / FStateTreeTaskBase / FStateTreeConditionBase
 			"GameplayStateTreeModule" // UStateTreeAIComponent / FStateTreeAITaskBase / 引擎 MoveTo 任务
 		});
+
+		// 编辑器内烘焙导航路径（BuildAIPaths → ANavigationDataChunkActor），打包目标不依赖 UnrealEd
+		if (Target.bBuildEditor)
+		{
+			PrivateDependencyModuleNames.Add("UnrealEd");
+		}
 	}
 }

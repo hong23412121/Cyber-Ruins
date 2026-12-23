@@ -28,4 +28,10 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Inventory")
 	static bool RemoveItemSafe(UObject* Inventory, UObject* Item, int32 Count);
+
+#if WITH_EDITOR
+	/** 编辑器内执行 Build Paths 烘焙导航数据块（避免运行时重建 20s 卡顿）；仅编辑器有效 */
+	UFUNCTION(BlueprintCallable, Category = "Editor")
+	static bool BuildNavigationPaths(UObject* WorldContextObject);
+#endif
 };

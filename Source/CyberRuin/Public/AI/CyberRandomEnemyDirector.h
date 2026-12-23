@@ -110,31 +110,35 @@ public:
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	bool bRandomizeLoot = true;
 
-	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理） */
+	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理；12-23 扩到 18/18 覆盖全图） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 TopLootCount = 8;
+	int32 TopLootCount = 18;
 
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 MidLootCount = 8;
+	int32 MidLootCount = 18;
 
 	/** 宝箱统一 Actor Scale：主角实际缩放 4 倍（身高约 720cm），5.0 => 可见网格约 725×719×418cm（高度到角色胯骨/腰线） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	float LootContainerScale = 5.0f;
 
-	/** 单个宝箱周围生成的怪物数量（用户定稿：1~2 只，不再密密麻麻） */
+	/** 单个宝箱周围生成的怪物数量（12-23 宝箱扩到 36 个覆盖全图，每箱固定 1 只保持低密度） */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
 	int32 MinEnemiesPerLoot = 1;
 
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 MaxEnemiesPerLoot = 2;
+	int32 MaxEnemiesPerLoot = 1;
 
 	/** 出生点安全半径(cm)：此范围内不刷怪、不放宝箱 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
 	float PlayerStartSafeRadius = 4000.f;
 
-	/** 宝箱之间最小间距(cm) */
+	/** 宝箱之间最小间距(cm)：12-23 全图最远点采样，50m 保证分散覆盖 */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	float MinLootSpacing = 1400.f;
+	float MinLootSpacing = 5000.f;
+
+	/** 进图后延迟启动布防(s)：让 LoadMap 先完成，避免导航/布防阻塞切图 */
+	UPROPERTY(EditAnywhere, Category = "战利品")
+	float StartupDelay = 0.35f;
 
 private:
 	/** 12-17 隔离测试（验收后删）：出生点旁固定刷 1 哨兵 + 1 故障体，验证可见/索敌/攻击链路 */
@@ -146,8 +150,11 @@ private:
 	/** 收集层锚点：该层的战利品容器/物品位置（|Z-FloorZ|<2500） */
 	void CollectAnchors(float FloorZ, TArray<FVector>& OutContainers, TArray<FVector>& OutItems) const;
 
-	/** 每局随机重排战利品：统一尺寸/蓝辉光、地下二层禁箱、出生点安全距离、按层补箱 */
+	/** 每局随机重排战利品：统一模型/尺寸/蓝辉光、全图最远点均匀布点、地下二层禁箱、出生点保护 */
 	void RandomizeLoot();
+
+	/** 延迟启动入口：LoadMap 完成后再随机布防，避免阻塞切图 */
+	void RunDirector();
 
 	/** 给宝箱附加淡蓝色柔和辉光（无阴影点光） */
 	void AttachBlueGlow(AActor* Container) const;
@@ -176,4 +183,10 @@ private:
 
 	/** 第二批待刷哨兵出生点（第一批抽到哨兵时记点延迟刷） */
 	TArray<FVector> PendingSentinelPoints;
+
+	/** 启动等待导航的轮询句柄（就绪后清除，防止重复布防） */
+	FTimerHandle StartupTimerHandle;
+
+	/** 幂等保护：单局只布防一次 */
+	bool bDirectorStarted = false;
 };

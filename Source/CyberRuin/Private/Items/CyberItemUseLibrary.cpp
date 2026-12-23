@@ -8,6 +8,10 @@
 #include "Kismet/GameplayStatics.h"
 #include "TimerManager.h"
 #include "UObject/UnrealType.h"
+#if WITH_EDITOR
+#include "EditorBuildUtils.h"
+#include "NavigationSystem.h"
+#endif
 
 namespace
 {
@@ -350,3 +354,21 @@ bool UCyberItemUseLibrary::RemoveItemSafe(UObject* Inventory, UObject* Item, int
 	UE_LOG(LogTemp, Display, TEXT("[RemoveItemSafe] 从背包扣除 %s ×%d，剩余 %d 件"), *Item->GetName(), Count, ItemsHelper.Num());
 	return true;
 }
+
+#if WITH_EDITOR
+bool UCyberItemUseLibrary::BuildNavigationPaths(UObject* WorldContextObject)
+{
+	UWorld* World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+	if (!World)
+	{
+		return false;
+	}
+	// World Partition 异步加载完成后有时仍残留 AsyncLoadLock(0x20)，导致 Build 被拒；先解除再烘焙
+	if (UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World))
+	{
+		NavSys->RemoveNavigationBuildLock(ENavigationBuildLock::AsyncLoadLock,
+			UNavigationSystemV1::ELockRemovalRebuildAction::NoRebuild);
+	}
+	return FEditorBuildUtils::EditorBuild(World, FBuildOptions::BuildAIPaths);
+}
+#endif

@@ -5,6 +5,7 @@
 #include "Components/CapsuleComponent.h"
 #include "Engine/PointLight.h"
 #include "Engine/TargetPoint.h"
+#include "NavMesh/NavMeshBoundsVolume.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
 #include "Components/PointLightComponent.h"
@@ -75,6 +76,40 @@ void ACyberRandomEnemyDirector::BeginPlay()
 {
 	Super::BeginPlay();
 
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	// 12-23 切图加载优化：BeginPlay 正处于 LoadMap 同步帧，此时导航网格尚未就绪，
+	// 同步执行 RandomizeLoot + 刷怪会长时间卡住“深入探索”切图。
+	// 导航改为运行时异步生成后，轮询等待导航构建完成再布防（带超时兜底），全程不阻塞切图。
+	TWeakObjectPtr<ACyberRandomEnemyDirector> WeakThis(this);
+	FTimerDelegate PollDelegate;
+	float Elapsed = 0.f;
+	PollDelegate.BindLambda([WeakThis, Elapsed]() mutable
+	{
+		if (!WeakThis.IsValid()) return;
+		UWorld* W = WeakThis->GetWorld();
+		UNavigationSystemV1* NavSys = W ? FNavigationSystem::GetCurrent<UNavigationSystemV1>(W) : nullptr;
+		Elapsed += 0.4f;
+		const bool bNavReady = NavSys && !NavSys->IsNavigationBeingBuiltOrLocked(WeakThis.Get());
+		if (bNavReady || Elapsed >= 45.f)
+		{
+			if (W) W->GetTimerManager().ClearTimer(WeakThis->StartupTimerHandle);
+			UE_LOG(LogTemp, Display, TEXT("[Director] 导航就绪（等待 %.1fs，ready=%d），开始布防"), Elapsed, bNavReady ? 1 : 0);
+			WeakThis->RunDirector();
+		}
+	});
+	World->GetTimerManager().SetTimer(StartupTimerHandle, PollDelegate, 0.4f, true, FMath::Max(StartupDelay, 0.05f));
+}
+
+void ACyberRandomEnemyDirector::RunDirector()
+{
+	if (bDirectorStarted) return;
+	bDirectorStarted = true;
+	const double T0 = FPlatformTime::Seconds();
 	UWorld* World = GetWorld();
 	if (!World)
 	{
@@ -250,8 +285,8 @@ void ACyberRandomEnemyDirector::BeginPlay()
 	{
 		SpawnSentinelWave();
 	}
-	UE_LOG(LogTemp, Display, TEXT("[Director] 本局布防：顶层 %d / 二层 %d（哨兵 %d 第二批）/ 审计官 1"),
-		TopSpawned, MidSpawned, SentinelsToSpawn.Num());
+	UE_LOG(LogTemp, Display, TEXT("[Director] 本局布防：顶层 %d / 二层 %d（哨兵 %d 第二批）/ 审计官 1，耗时 %.2fs"),
+		TopSpawned, MidSpawned, SentinelsToSpawn.Num(), FPlatformTime::Seconds() - T0);
 }
 
 void ACyberRandomEnemyDirector::DebugSpawnBesidePlayerStart()
@@ -407,7 +442,7 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 	FVector StartLoc;
 	const bool bHasStart = GetPlayerStartLocation(StartLoc);
 
-	// 0) 清理地图残留的红色信标柱/球（R9_Beacon_Pole*/Ball*，旧布防标记，随机重排后会变成孤立红柱）
+	// 0) 清理地图残留的红色信标柱/球（R9_Beacon_Pole*/Ball*）
 	int32 RemovedBeacons = 0;
 	for (TActorIterator<AActor> It(World); It; ++It)
 	{
@@ -431,9 +466,9 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 		UE_LOG(LogTemp, Display, TEXT("[Director] 已清理 %d 个残留红色信标柱/球"), RemovedBeacons);
 	}
 
-	// 1) 收集现有锚点（用于随机重排中心）与分层宝箱
+	// 1) 收集宝箱锚点；把散落 BP_LootItem 统一转成 BP_LootContainer（模型/尺寸/交互一致）
 	TArray<FVector> TopCenters, MidCenters;
-	TArray<AActor*> TopBoxes, MidBoxes, BottomBoxes, Items;
+	TArray<AActor*> TopBoxes, MidBoxes, BottomBoxes;
 	for (TActorIterator<AActor> It(World, ContainerClass); It; ++It)
 	{
 		AActor* Box = *It;
@@ -453,22 +488,63 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 			MidCenters.Add(Box->GetActorLocation());
 		}
 	}
+	TArray<AActor*> LegacyItems;
 	for (TActorIterator<AActor> It(World, ItemClass); It; ++It)
 	{
-		AActor* Item = *It;
-		Items.Add(Item);
-		const float Z = Item->GetActorLocation().Z;
-		if (FMath::Abs(Z - TopFloorZ) < LayerZTolerance) TopCenters.Add(Item->GetActorLocation());
-		else if (FMath::Abs(Z - MidFloorZ) < LayerZTolerance) MidCenters.Add(Item->GetActorLocation());
+		LegacyItems.Add(*It);
+	}
+	for (AActor* Item : LegacyItems)
+	{
+		if (!IsValid(Item)) continue;
+		const FVector Loc = Item->GetActorLocation();
+		const FRotator Rot = Item->GetActorRotation();
+		const float Z = Loc.Z;
+		if (FMath::Abs(Z - BottomFloorZ) < LayerZTolerance)
+		{
+			Item->Destroy();
+			continue;
+		}
+		FActorSpawnParameters P;
+		P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		AActor* NewBox = World->SpawnActor<AActor>(ContainerClass, Loc, Rot, P);
+		if (NewBox)
+		{
+			if (FMath::Abs(Z - TopFloorZ) < LayerZTolerance)
+			{
+				TopBoxes.Add(NewBox);
+				TopCenters.Add(Loc);
+			}
+			else if (FMath::Abs(Z - MidFloorZ) < LayerZTolerance)
+			{
+				MidBoxes.Add(NewBox);
+				MidCenters.Add(Loc);
+			}
+		}
+		Item->Destroy();
 	}
 
-	// 2) 地下二层禁止宝箱
+	// 2) 地下二层禁止宝箱 + 清理不属于任何楼层的游离箱（悬空装饰箱等）
 	for (AActor* Box : BottomBoxes)
 	{
 		if (IsValid(Box)) Box->Destroy();
 	}
+	TArray<AActor*> StrayBoxes;
+	for (TActorIterator<AActor> It(World, ContainerClass); It; ++It)
+	{
+		const float Z = (*It)->GetActorLocation().Z;
+		if (FMath::Abs(Z - TopFloorZ) >= LayerZTolerance
+			&& FMath::Abs(Z - MidFloorZ) >= LayerZTolerance
+			&& FMath::Abs(Z - BottomFloorZ) >= LayerZTolerance)
+		{
+			StrayBoxes.Add(*It);
+		}
+	}
+	for (AActor* Box : StrayBoxes)
+	{
+		if (IsValid(Box)) Box->Destroy();
+	}
 
-	// 3) 顶层/二层补齐或裁剪宝箱数量
+	// 3) 顶层/二层按目标数量补齐或裁剪
 	const auto AdjustBoxes = [&](TArray<AActor*>& Boxes, TArray<FVector>& Centers, int32 Target, float FloorZ)
 	{
 		while (Boxes.Num() > Target)
@@ -483,88 +559,128 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 			AActor* Box = World->SpawnActor<AActor>(ContainerClass, FVector(0.f, 0.f, FloorZ), FRotator::ZeroRotator, Params);
 			if (!Box) break;
 			Boxes.Add(Box);
-			if (Centers.Num() > 0) Centers.Add(Centers[FMath::RandRange(0, Centers.Num() - 1)]);
+			if (Centers.Num() > 0)
+			{
+				const FVector RandomCenter = Centers[FMath::RandRange(0, Centers.Num() - 1)];
+				Centers.Add(RandomCenter);
+			}
 		}
 	};
 	AdjustBoxes(TopBoxes, TopCenters, TopLootCount, TopFloorZ);
 	AdjustBoxes(MidBoxes, MidCenters, MidLootCount, MidFloorZ);
 
-	// 4) 统一尺寸（约 160×159×92cm，游戏内正常装备箱大小）+ 淡蓝辉光 + 每局随机重排
-	TArray<FVector> Placed;
-	const auto PlaceLoot = [&](AActor* Box, const TArray<FVector>& Centers, float FloorZ)
+	// 4) 统一模型缩放（Mesh 相对 1.45 × Actor 5.0）、Actor 尺度、淡蓝辉光
+	const auto NormalizeBox = [&](AActor* Box)
 	{
 		if (!IsValid(Box)) return;
 		Box->SetActorScale3D(FVector(LootContainerScale));
+		if (UStaticMeshComponent* Mesh = Box->FindComponentByClass<UStaticMeshComponent>())
+		{
+			Mesh->SetRelativeScale3D(FVector(1.45f));
+		}
 		AttachBlueGlow(Box);
-		FVector Best = FVector::ZeroVector;
-		for (int32 Attempt = 0; Attempt < 48; ++Attempt)
-		{
-			const FVector Center = Centers.Num() > 0
-				? Centers[FMath::RandRange(0, Centers.Num() - 1)]
-				: FVector(0.f, 0.f, FloorZ);
-			const FVector Desired(
-				Center.X + FMath::RandRange(-5500.f, 5500.f),
-				Center.Y + FMath::RandRange(-5500.f, 5500.f),
-				FloorZ);
-			FNavLocation Proj;
-			if (!NavSys->ProjectPointToNavigation(Desired, Proj, FVector(2000.f, 2000.f, 2000.f)))
-			{
-				continue;
-			}
-			if (FMath::Abs(Proj.Location.Z - FloorZ) >= LayerZTolerance)
-			{
-				continue;
-			}
-			if (bHasStart && FVector::Dist2D(Proj.Location, StartLoc) < PlayerStartSafeRadius)
-			{
-				continue;
-			}
-			bool bTooClose = false;
-			for (const FVector& P : Placed)
-			{
-				if (FVector::Dist2D(P, Proj.Location) < MinLootSpacing)
-				{
-					bTooClose = true;
-					break;
-				}
-			}
-			if (bTooClose) continue;
-			const FVector CheckCenter = Proj.Location + FVector(0.f, 0.f, 60.f);
-			if (World->OverlapBlockingTestByChannel(CheckCenter, FQuat::Identity, ECC_Pawn,
-				FCollisionShape::MakeSphere(240.f)))
-			{
-				continue;
-			}
-			Best = Proj.Location;
-			break;
-		}
-		if (!Best.IsZero())
-		{
-			Box->SetActorLocation(Best + FVector(0.f, 0.f, 10.f));
-			Placed.Add(Best);
-		}
 	};
-	for (AActor* Box : TopBoxes) PlaceLoot(Box, TopCenters, TopFloorZ);
-	for (AActor* Box : MidBoxes) PlaceLoot(Box, MidCenters, MidFloorZ);
 
-	// 5) 散落物资按 4 倍角色尺度放大（mesh 相对缩放 0.3 -> 1.7，约 242×174×148cm）并避开出生点安全圈
-	for (AActor* Item : Items)
+	// 5) 全图均匀布点：取导航体积范围 -> 20×20 抖动网格投影 -> 同层/出生点/碰撞校验 -> 最远点贪心采样
+	FVector NavMin(-92490.f, -82597.f, -25000.f), NavMax(63386.f, 63313.f, 35000.f);
+	for (TActorIterator<ANavMeshBoundsVolume> It(World); It; ++It)
 	{
-		if (!IsValid(Item)) continue;
-		if (UStaticMeshComponent* ItemMesh = Item->FindComponentByClass<UStaticMeshComponent>())
-		{
-			ItemMesh->SetRelativeScale3D(FVector(1.7f));
-		}
-		const FVector Loc = Item->GetActorLocation();
-		if (bHasStart && FMath::Abs(Loc.Z - TopFloorZ) < LayerZTolerance
-			&& FVector::Dist2D(Loc, StartLoc) < PlayerStartSafeRadius)
-		{
-			FVector Dir = Loc - StartLoc;
-			Dir.Z = 0.f;
-			if (Dir.IsNearlyZero()) Dir = FVector(1.f, 0.f, 0.f);
-			Item->SetActorLocation(StartLoc + Dir.GetSafeNormal() * (PlayerStartSafeRadius + 600.f));
-		}
+		FVector Origin, Extent;
+		It->GetActorBounds(false, Origin, Extent);
+		NavMin.X = Origin.X - Extent.X;
+		NavMin.Y = Origin.Y - Extent.Y;
+		NavMax.X = Origin.X + Extent.X;
+		NavMax.Y = Origin.Y + Extent.Y;
+		break;
 	}
+	NavMin.X += 1500.f; NavMin.Y += 1500.f;
+	NavMax.X -= 1500.f; NavMax.Y -= 1500.f;
+
+	const auto PlaceLoot = [&](const TArray<AActor*>& Boxes, float FloorZ)
+	{
+		const int32 Target = Boxes.Num();
+		if (Target <= 0) return;
+
+		TArray<FVector> Candidates;
+		constexpr int32 Grid = 20;
+		const float StepX = (NavMax.X - NavMin.X) / Grid;
+		const float StepY = (NavMax.Y - NavMin.Y) / Grid;
+		for (int32 gx = 0; gx < Grid; ++gx)
+		{
+			for (int32 gy = 0; gy < Grid; ++gy)
+			{
+				const FVector Desired(
+					NavMin.X + StepX * (gx + FMath::FRandRange(0.15f, 0.85f)),
+					NavMin.Y + StepY * (gy + FMath::FRandRange(0.15f, 0.85f)),
+					FloorZ);
+				FNavLocation Proj;
+				if (!NavSys->ProjectPointToNavigation(Desired, Proj, FVector(2500.f, 2500.f, 2500.f))) continue;
+				if (FMath::Abs(Proj.Location.Z - FloorZ) >= LayerZTolerance) continue;
+				if (bHasStart && FVector::Dist2D(Proj.Location, StartLoc) < PlayerStartSafeRadius) continue;
+				if (World->OverlapBlockingTestByChannel(Proj.Location + FVector(0.f, 0.f, 200.f), FQuat::Identity,
+					ECC_Pawn, FCollisionShape::MakeSphere(300.f))) continue;
+				Candidates.Add(Proj.Location);
+			}
+		}
+		// 网格采样不足时全范围随机补候选
+		for (int32 Attempt = 0; Candidates.Num() < Target && Attempt < 200; ++Attempt)
+		{
+			const FVector Desired(FMath::FRandRange(NavMin.X, NavMax.X), FMath::FRandRange(NavMin.Y, NavMax.Y), FloorZ);
+			FNavLocation Proj;
+			if (!NavSys->ProjectPointToNavigation(Desired, Proj, FVector(2500.f, 2500.f, 2500.f))) continue;
+			if (FMath::Abs(Proj.Location.Z - FloorZ) >= LayerZTolerance) continue;
+			if (bHasStart && FVector::Dist2D(Proj.Location, StartLoc) < PlayerStartSafeRadius) continue;
+			Candidates.Add(Proj.Location);
+		}
+		if (Candidates.Num() <= 0)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[Director] 战利品层 Z=%.0f 无有效导航候选点，保留原位"), FloorZ);
+			for (AActor* Box : Boxes) NormalizeBox(Box);
+			return;
+		}
+
+		// 最远点贪心：首点随机，后续选“到已选点最小距离”最大的候选（扰动保证每局不同）
+		TArray<FVector> Selected;
+		Selected.Add(Candidates[FMath::RandRange(0, Candidates.Num() - 1)]);
+		while (Selected.Num() < Target)
+		{
+			int32 BestIdx = -1;
+			float BestScore = -1.f;
+			for (int32 i = 0; i < Candidates.Num(); ++i)
+			{
+				const FVector& C = Candidates[i];
+				bool bDuplicate = false;
+				float MinD = FLT_MAX;
+				for (const FVector& S : Selected)
+				{
+					const float D = FVector::Dist2D(C, S);
+					if (D < 50.f) { bDuplicate = true; break; }
+					MinD = FMath::Min(MinD, D);
+				}
+				if (bDuplicate) continue;
+				const float Score = MinD * FMath::FRandRange(0.85f, 1.15f);
+				if (Score > BestScore) { BestScore = Score; BestIdx = i; }
+			}
+			if (BestIdx < 0) break;
+			Selected.Add(Candidates[BestIdx]);
+		}
+
+		for (int32 i = 0; i < Target && i < Selected.Num(); ++i)
+		{
+			Boxes[i]->SetActorLocation(Selected[i] + FVector(0.f, 0.f, 10.f));
+			NormalizeBox(Boxes[i]);
+		}
+		float MinX = FLT_MAX, MaxX = -FLT_MAX, MinY = FLT_MAX, MaxY = -FLT_MAX;
+		for (const FVector& S : Selected)
+		{
+			MinX = FMath::Min(MinX, S.X); MaxX = FMath::Max(MaxX, S.X);
+			MinY = FMath::Min(MinY, S.Y); MaxY = FMath::Max(MaxY, S.Y);
+		}
+		UE_LOG(LogTemp, Display, TEXT("[Director] 战利品层 Z=%.0f：%d 箱，覆盖 X[%.0f,%.0f] Y[%.0f,%.0f]（跨度 %.0f×%.0f m）"),
+			FloorZ, Selected.Num(), MinX, MaxX, MinY, MaxY, (MaxX - MinX) / 100.f, (MaxY - MinY) / 100.f);
+	};
+	PlaceLoot(TopBoxes, TopFloorZ);
+	PlaceLoot(MidBoxes, MidFloorZ);
 	UE_LOG(LogTemp, Display, TEXT("[Director] 战利品随机化：顶层 %d 箱 / 二层 %d 箱 / 地下二层宝箱 %d 已清空"),
 		TopBoxes.Num(), MidBoxes.Num(), BottomBoxes.Num());
 }
