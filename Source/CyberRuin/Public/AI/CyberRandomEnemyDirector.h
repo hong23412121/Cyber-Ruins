@@ -74,7 +74,7 @@ public:
 
 	/** 哨兵全局预算 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 SentinelBudget = 300;
+	int32 SentinelBudget = 180;
 
 	// ---------- 底层 ----------
 	/** 审计官出生点（12-22 用户定稿第三层中心；运行时大范围投影导航贴地） */
@@ -130,17 +130,17 @@ public:
 
 	/** 与物资箱解绑后，各层独立巡逻的普通怪总数 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 TopRoamingEnemyCount = 85;
+	int32 TopRoamingEnemyCount = 60;
 
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 MidRoamingEnemyCount = 35;
+	int32 MidRoamingEnemyCount = 25;
 
 	/** 与物资箱联动的蜂巢数（仅这些蜂群会在玩家开箱时吸引过来） */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 TopLootHiveCount = 45;
+	int32 TopLootHiveCount = 32;
 
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 MidLootHiveCount = 8;
+	int32 MidLootHiveCount = 6;
 
 	/** 出生点安全半径(cm)：此范围内不刷怪、不放宝箱 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
