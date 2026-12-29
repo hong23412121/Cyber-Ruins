@@ -3,6 +3,8 @@
 #include "AI/CyberAIFunctionLibrary.h"
 #include "Components/ProgressBar.h"
 #include "Components/TextBlock.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
@@ -65,6 +67,13 @@ void ALootHoldInteractManager::CreatePromptWidget()
 	HintText = Cast<UTextBlock>(FindObjectFast<UObject>(PromptWidget, TEXT("HintText")));
 	if (!HintText) HintText = Cast<UTextBlock>(FindObjectFast<UObject>(PromptWidget, TEXT("CR_PromptSub")));
 	PromptWidget->AddToViewport(20);
+	// WBP_LootHoldPrompt 的画布偏移以中心点为原点（左 -230 / 右 +230），放在画面下方中央
+	FVector2D ViewSize(1920.f, 1080.f);
+	if (GEngine && GEngine->GameViewport)
+	{
+		GEngine->GameViewport->GetViewportSize(ViewSize);
+	}
+	PromptWidget->SetPositionInViewport(FVector2D(ViewSize.X * 0.5f, ViewSize.Y * 0.74f), false);
 	PromptWidget->SetVisibility(ESlateVisibility::Collapsed);
 }
 
