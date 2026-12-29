@@ -298,3 +298,47 @@ FName UCyberAIFunctionLibrary::StealMostValuableItem(APawn* Target)
 		*GetNameSafe(Target), *BestItemData->GetName(), BestQuantity, BestTotalValue);
 	return BestItemData->GetFName();
 }
+
+namespace
+{
+	/** 当前正在被长按 E 搜索的物资箱 → 搜索者（仅蜂群读取，普通怪物不感知） */
+	TMap<TWeakObjectPtr<const AActor>, TWeakObjectPtr<AActor>> GActiveLootSearches;
+}
+
+void UCyberAIFunctionLibrary::NotifyLootSearchStarted(AActor* LootContainer, AActor* Searcher)
+{
+	if (!IsValid(LootContainer) || !IsValid(Searcher))
+	{
+		return;
+	}
+	GActiveLootSearches.Add(LootContainer, Searcher);
+	UE_LOG(LogTemp, Display, TEXT("[开箱联动] %s 开始搜索，附近蜂群被吸引"), *LootContainer->GetName());
+}
+
+void UCyberAIFunctionLibrary::NotifyLootSearchStopped(AActor* LootContainer)
+{
+	if (!IsValid(LootContainer))
+	{
+		return;
+	}
+	GActiveLootSearches.Remove(LootContainer);
+}
+
+bool UCyberAIFunctionLibrary::IsLootBeingSearched(const AActor* LootContainer, AActor*& OutSearcher)
+{
+	OutSearcher = nullptr;
+	if (!IsValid(LootContainer))
+	{
+		return false;
+	}
+	if (const TWeakObjectPtr<AActor>* Found = GActiveLootSearches.Find(LootContainer))
+	{
+		if (Found->IsValid())
+		{
+			OutSearcher = Found->Get();
+			return true;
+		}
+		GActiveLootSearches.Remove(LootContainer);
+	}
+	return false;
+}

@@ -142,35 +142,12 @@ void ACyberEnemyAIController::HandleTargetPerceptionUpdated(AActor* Actor, FAISt
 		return;
 	}
 
-	// 敌我过滤（方案 §11 集成约束）：普通怪只把玩家当目标，怪与怪互不触发追击/绕后，
-	// 否则哨兵会去追掠食者、掠食者绕到哨兵背后——测试关卡多怪同屏时尤其致命。
-	// 例外：故障体 bTargetOtherEnemies = 敌我不分——其他活怪（含故障体同伴）也是有效目标
+	// 硬约束：怪物之间绝不互相索敌/攻击（12-29 用户定稿，取消故障体「敌我不分」）。
+	// 任何非玩家控制的 Pawn 一律忽略，无论蓝图/实例上的 bTargetOtherEnemies 为何值。
 	const APawn* SensedPawn = Cast<APawn>(Actor);
-	if (!SensedPawn)
+	if (!SensedPawn || !SensedPawn->IsPlayerControlled())
 	{
 		return;
-	}
-	if (!SensedPawn->IsPlayerControlled())
-	{
-		const ACyberEnemyAIController* SensedAIC = Cast<ACyberEnemyAIController>(SensedPawn->GetController());
-		const bool bValidMonsterTarget = bTargetOtherEnemies && SensedAIC && !SensedAIC->bDead
-			&& SensedPawn != GetPawn();
-		if (!bValidMonsterTarget)
-		{
-			return;
-		}
-	}
-
-	// 故障体优先玩家（12-22 用户定稿）：视野内同时有玩家和其他怪时打玩家——
-	// 当前目标已是玩家时，看见其他怪不换目标不清状态（玩家丢了才会捡怪目标）
-	if (bTargetOtherEnemies && CurrentTarget != nullptr)
-	{
-		const APawn* CurrentTargetPawn = Cast<APawn>(CurrentTarget.Get());
-		if (CurrentTargetPawn && CurrentTargetPawn->IsPlayerControlled()
-			&& SensedPawn != GetPawn() && !SensedPawn->IsPlayerControlled())
-		{
-			return;
-		}
 	}
 
 	bCanSeeTarget = Stimulus.WasSuccessfullySensed();
@@ -451,6 +428,12 @@ void ACyberEnemyAIController::HandleAttackHit(float HitRange, int32 Damage, bool
 		UE_LOG(LogTemp, Display, TEXT("[Attack] %s 出招生效帧无目标，落空"), *GetNameSafe(GetPawn()));
 		return;
 	}
+	// 只打玩家：即使 StateTree/弹道把目标写成其它怪，也直接判落空
+	const APawn* TargetPawn = Cast<APawn>(Target);
+	if (!TargetPawn || !TargetPawn->IsPlayerControlled())
+	{
+		return;
+	}
 
 	const float Dist = FVector::Dist2D(GetPawn()->GetActorLocation(), Target->GetActorLocation());
 	const float Range = bIsAOE ? AoeRadius : HitRange;
@@ -472,6 +455,12 @@ void ACyberEnemyAIController::HandleAttackHit(float HitRange, int32 Damage, bool
 bool ACyberEnemyAIController::TryReceiveHit(AActor* Attacker, float HitRange, int32 Damage)
 {
 	if (bDead || !Attacker || !GetPawn() || Damage <= 0)
+	{
+		return false;
+	}
+	// 怪物之间免疫彼此攻击（玩家子弹/近战 Instigator 为玩家控制 Pawn）
+	const APawn* AttackerPawn = Cast<APawn>(Attacker);
+	if (!AttackerPawn || !AttackerPawn->IsPlayerControlled())
 	{
 		return false;
 	}

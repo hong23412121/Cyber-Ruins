@@ -2,6 +2,8 @@
 
 #include "AI/CyberAIFunctionLibrary.h"
 #include "AI/PatrolRouteComponent.h"
+#include "AI/SwarmHive.h"
+#include "UI/LootHoldInteractManager.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/PointLight.h"
 #include "Engine/TargetPoint.h"
@@ -37,8 +39,8 @@ namespace
 	constexpr float MidFloorZ = -3662.f;
 	constexpr float BottomFloorZ = -20758.f;
 
-	/** 层归属判定容差：|ActorZ - 地板Z| < 此值算该层锚点 */
-	constexpr float LayerZTolerance = 2500.f;
+	/** 层归属判定容差：收紧到 400cm，避免命中夹层平台/天桥造成箱子悬浮在楼层之间 */
+	constexpr float LayerZTolerance = 400.f;
 
 	/** 战利品锚点路径 */
 	const TCHAR* const LootContainerAssetPath = TEXT("/Game/XuTang/Items/BP_LootContainer.BP_LootContainer_C");
@@ -66,10 +68,9 @@ ACyberRandomEnemyDirector::ACyberRandomEnemyDirector()
 {
 	PrimaryActorTick.bCanEverTick = false;
 
-	// 默认池子（12-22 用户定稿：掠食者移出池子改固定刷——顶层/二层各 1 只 relentless 追杀）
-	TopPool = { ECyberSpawnerEnemy::Glitch, ECyberSpawnerEnemy::SwarmHive, ECyberSpawnerEnemy::Sentinel };
-	MidPool = { ECyberSpawnerEnemy::Glitch, ECyberSpawnerEnemy::SwarmHive, ECyberSpawnerEnemy::Sentinel,
-		ECyberSpawnerEnemy::Arbiter };
+	// 12-29 用户定稿：普通怪与物资箱完全解绑、正常巡逻；蜂群仅通过「绑定物资箱」生成
+	TopPool = { ECyberSpawnerEnemy::Glitch, ECyberSpawnerEnemy::Sentinel, ECyberSpawnerEnemy::Arbiter };
+	MidPool = { ECyberSpawnerEnemy::Glitch, ECyberSpawnerEnemy::Sentinel, ECyberSpawnerEnemy::Arbiter };
 }
 
 void ACyberRandomEnemyDirector::BeginPlay()
@@ -116,6 +117,16 @@ void ACyberRandomEnemyDirector::RunDirector()
 		return;
 	}
 
+	// 长按 E 开箱管理器（靠近提示 + 3 秒长按 + 仅蜂群联动）
+	{
+		bool bHasHoldMgr = false;
+		for (TActorIterator<ALootHoldInteractManager> It(World); It; ++It) { bHasHoldMgr = true; break; }
+		if (!bHasHoldMgr)
+		{
+			World->SpawnActor<ALootHoldInteractManager>();
+		}
+	}
+
 	// ===== 12-17 隔离测试模式：三批（哨兵+故障体 / 掠食者+蜂群 / 裁决者+审计官）12-22 全部验收通过 =====
 	// 已改 false 恢复随机布防（12-22 用户定稿大规模版：顶层 25 / 二层 50 / 底层审计官居中）。
 	// 隔离代码保留备查——再要单怪验证改回 true 即可。
@@ -141,131 +152,34 @@ void ACyberRandomEnemyDirector::RunDirector()
 	UE_LOG(LogTemp, Display, TEXT("[Director] 锚点：顶层 %d（箱 %d）/ 二层 %d（箱 %d）"),
 		TopAnchors.Num(), TopContainers.Num(), MidAnchors.Num(), MidContainers.Num());
 
-	// ---------- 类型预算（12-23 用户定稿：合计 600 = 200 箱 × 3 只把守怪上界）----------
-	// 抽到预算耗尽的类型 → 换池内还有预算的；池内全耗尽 → 本层提前收工。
-	// 故障体预算压到 120 以内，防互殴清场（"所有怪没等主角打先被故障体打死"）。
+	// ---------- 类型预算（12-29 用户定稿：普通怪全层独立巡逻，与物资箱彻底解绑） ----------
 	int32 GlitchLeft = GlitchBudget;
-	int32 SwarmLeft = SwarmBudget;
+	int32 SwarmLeft = 0; // SwarmHive 不再作为普通怪独立刷，仅由绑定物资箱生成
 	int32 SentinelLeft = SentinelBudget;
 	int32 ArbiterLeft = MaxArbiterPerMatch;
-	const auto BudgetLeft = [&GlitchLeft, &SwarmLeft, &SentinelLeft, &ArbiterLeft](ECyberSpawnerEnemy Type) -> int32
-	{
-		switch (Type)
-		{
-		case ECyberSpawnerEnemy::Glitch:    return GlitchLeft;
-		case ECyberSpawnerEnemy::SwarmHive: return SwarmLeft;
-		case ECyberSpawnerEnemy::Sentinel:  return SentinelLeft;
-		case ECyberSpawnerEnemy::Arbiter:   return ArbiterLeft;
-		default:                            return 0;
-		}
-	};
-	const auto ConsumeBudget = [&GlitchLeft, &SwarmLeft, &SentinelLeft, &ArbiterLeft](ECyberSpawnerEnemy Type)
-	{
-		switch (Type)
-		{
-		case ECyberSpawnerEnemy::Glitch:    --GlitchLeft;    break;
-		case ECyberSpawnerEnemy::SwarmHive: --SwarmLeft;     break;
-		case ECyberSpawnerEnemy::Sentinel:  --SentinelLeft;  break;
-		case ECyberSpawnerEnemy::Arbiter:   --ArbiterLeft;   break;
-		default:                                             break;
-		}
-	};
-	// 预算感知抽类型：先均匀抽，抽到耗尽的从池内还有预算的里重抽；全耗尽返回 false
-	const auto TryDrawType = [&BudgetLeft](const TArray<ECyberSpawnerEnemy>& Pool, ECyberSpawnerEnemy& OutType) -> bool
-	{
-		if (Pool.Num() <= 0)
-		{
-			return false;
-		}
-		const ECyberSpawnerEnemy Drawn = Pool[FMath::RandRange(0, Pool.Num() - 1)];
-		if (BudgetLeft(Drawn) > 0)
-		{
-			OutType = Drawn;
-			return true;
-		}
-		TArray<ECyberSpawnerEnemy> Available;
-		for (const ECyberSpawnerEnemy Candidate : Pool)
-		{
-			if (BudgetLeft(Candidate) > 0)
-			{
-				Available.Add(Candidate);
-			}
-		}
-		if (Available.Num() <= 0)
-		{
-			return false;
-		}
-		OutType = Available[FMath::RandRange(0, Available.Num() - 1)];
-		return true;
-	};
 
-	// ---------- 按宝箱布防（12-23 用户定稿：每个宝箱周围 2~3 只把守怪） ----------
 	int32 TopSpawned = 0;
 	int32 MidSpawned = 0;
 	int32 FailedPoints = 0;
-	const auto SpawnAroundLoot = [&](const TArray<FVector>& Containers,
-		const TArray<ECyberSpawnerEnemy>& Pool, int32& OutCount)
+	SpawnRoamingEnemies(TopFloorZ, TopPool, TopRoamingEnemyCount,
+		GlitchLeft, SwarmLeft, SentinelLeft, ArbiterLeft, TopSpawned, FailedPoints);
+	SpawnRoamingEnemies(MidFloorZ, MidPool, MidRoamingEnemyCount,
+		GlitchLeft, SwarmLeft, SentinelLeft, ArbiterLeft, MidSpawned, FailedPoints);
+
+	// ---------- 仅蜂群与物资箱有联系：在部分箱子旁放绑定蜂巢 ----------
+	UClass* BoxClass = LoadObject<UClass>(nullptr, LootContainerAssetPath);
+	TArray<AActor*> TopBoxes, MidBoxes;
+	if (BoxClass)
 	{
-		// 洗牌后逐箱分配，保证每只箱子都有 2~3 只把守怪，不集中在一批箱子上
-		TArray<FVector> Shuffled = Containers;
-		for (int32 i = Shuffled.Num() - 1; i > 0; --i)
+		for (TActorIterator<AActor> It(World, BoxClass); It; ++It)
 		{
-			Shuffled.Swap(i, FMath::RandRange(0, i));
+			const float Z = It->GetActorLocation().Z;
+			if (FMath::Abs(Z - TopFloorZ) < LayerZTolerance) TopBoxes.Add(*It);
+			else if (FMath::Abs(Z - MidFloorZ) < LayerZTolerance) MidBoxes.Add(*It);
 		}
-		// 贴箱采样 + 拥挤区兜底（放大半径并加倍重试），保证每箱 2~3 只把守怪尽量不漏
-		const auto FindGuardPoint = [&](const FVector& Chest, float Radius, FVector& OutPoint) -> bool
-		{
-			if (FindSpawnPoint(TArray<FVector>{ Chest }, OutPoint, Radius, SpawnAttempts))
-			{
-				return true;
-			}
-			return FindSpawnPoint(TArray<FVector>{ Chest }, OutPoint, Radius * 1.8f, SpawnAttempts * 2);
-		};
-		for (const FVector& Chest : Shuffled)
-		{
-			const int32 Count = FMath::RandRange(MinEnemiesPerLoot, MaxEnemiesPerLoot);
-			for (int32 i = 0; i < Count; ++i)
-			{
-				ECyberSpawnerEnemy Type;
-				if (!TryDrawType(Pool, Type))
-				{
-					return; // 预算耗尽
-				}
-				ConsumeBudget(Type);
-				FVector Point;
-				if (Type == ECyberSpawnerEnemy::Sentinel)
-				{
-					// 哨兵：第二批刷（先记出生点，巡逻点届时生成）
-					if (FindGuardPoint(Chest, 1500.f, Point))
-					{
-						PendingSentinelPoints.Add(Point);
-						++OutCount;
-					}
-					else
-					{
-						++FailedPoints;
-					}
-				}
-				else if (FindGuardPoint(Chest, Type == ECyberSpawnerEnemy::Arbiter ? 1200.f : 1500.f, Point))
-				{
-					if (SpawnEnemy(Type, Point))
-					{
-						++OutCount;
-					}
-					else
-					{
-						++FailedPoints;
-					}
-				}
-				else
-				{
-					++FailedPoints;
-				}
-			}
-		}
-	};
-	SpawnAroundLoot(TopContainers, TopPool, TopSpawned);
-	SpawnAroundLoot(MidContainers, MidPool, MidSpawned);
+	}
+	SpawnLootBoundHives(TopBoxes, TopLootHiveCount);
+	SpawnLootBoundHives(MidBoxes, MidLootHiveCount);
 
 	// ---------- 掠食者固定刷（12-22 用户定稿："掠食者不属于普通怪了"）——顶层/二层各 1 只 ----------
 	// relentless 追杀（锁定无视遮挡 + 距家 20000 放弃）在 AIC 层实现，BP_AIC_Predator 烘开
@@ -316,8 +230,8 @@ void ACyberRandomEnemyDirector::RunDirector()
 	{
 		SpawnSentinelWave();
 	}
-	UE_LOG(LogTemp, Display, TEXT("[Director] 本局布防：顶层把守 %d / 二层把守 %d（哨兵 %d 第二批）/ 失败点 %d / 掠食者 2 / 审计官 1，耗时 %.2fs"),
-		TopSpawned, MidSpawned, SentinelsToSpawn.Num(), FailedPoints, FPlatformTime::Seconds() - T0);
+	UE_LOG(LogTemp, Display, TEXT("[Director] 本局布防：顶层巡逻 %d / 二层巡逻 %d（哨兵 %d 独立路线）/ 失败点 %d / 掠食者 2 / 审计官 1 / 绑定蜂巢 %d+%d，耗时 %.2fs"),
+		TopSpawned, MidSpawned, SentinelsToSpawn.Num(), FailedPoints, TopLootHiveCount, MidLootHiveCount, FPlatformTime::Seconds() - T0);
 }
 
 void ACyberRandomEnemyDirector::DebugSpawnBesidePlayerStart()
@@ -419,44 +333,6 @@ bool ACyberRandomEnemyDirector::GetPlayerStartLocation(FVector& OutLoc) const
 		return true;
 	}
 	return false;
-}
-
-void ACyberRandomEnemyDirector::AttachBlueGlow(AActor* Container) const
-{
-	UWorld* World = GetWorld();
-	if (!World || !Container)
-	{
-		return;
-	}
-	// 已带蓝光则不重复附加
-	TArray<AActor*> Attached;
-	Container->GetAttachedActors(Attached);
-	for (const AActor* Child : Attached)
-	{
-		if (Child && Child->GetClass() == APointLight::StaticClass())
-		{
-			return;
-		}
-	}
-	const FVector GlowLoc = Container->GetActorLocation() + FVector(0.f, 0.f, 180.f);
-	APointLight* Light = World->SpawnActor<APointLight>(GlowLoc, FRotator::ZeroRotator);
-	if (!Light)
-	{
-		return;
-	}
-	Light->AttachToActor(Container, FAttachmentTransformRules::KeepWorldTransform);
-	Light->Tags.Add(FName(TEXT("LootBlueGlow")));
-#if WITH_EDITOR
-	Light->SetActorLabel(TEXT("LootBlueGlow"));
-#endif
-	if (UPointLightComponent* LC = Light->FindComponentByClass<UPointLightComponent>())
-	{
-		LC->SetIntensity(8.0f);
-		LC->SetAttenuationRadius(1400.f);
-		LC->SetLightColor(FLinearColor(0.22f, 0.62f, 1.0f));
-		LC->SetCastShadows(false);
-		LC->SetSourceRadius(30.f);
-	}
 }
 
 void ACyberRandomEnemyDirector::RandomizeLoot()
@@ -609,24 +485,9 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 		{
 			Mesh->SetRelativeScale3D(FVector(1.45f));
 		}
-		AttachBlueGlow(Box);
 	};
 
-	// 5) 全图均匀布点：取导航体积范围 -> 20×20 抖动网格投影 -> 同层/出生点/碰撞校验 -> 最远点贪心采样
-	FVector NavMin(-92490.f, -82597.f, -25000.f), NavMax(63386.f, 63313.f, 35000.f);
-	for (TActorIterator<ANavMeshBoundsVolume> It(World); It; ++It)
-	{
-		FVector Origin, Extent;
-		It->GetActorBounds(false, Origin, Extent);
-		NavMin.X = Origin.X - Extent.X;
-		NavMin.Y = Origin.Y - Extent.Y;
-		NavMax.X = Origin.X + Extent.X;
-		NavMax.Y = Origin.Y + Extent.Y;
-		break;
-	}
-	NavMin.X += 1500.f; NavMin.Y += 1500.f;
-	NavMax.X -= 1500.f; NavMax.Y -= 1500.f;
-
+	// 5) 全图均匀布点（严格同层地面射线贴地，杜绝夹层悬浮）
 	const auto PlaceLoot = [&](const TArray<AActor*>& Boxes, float FloorZ)
 	{
 		const int32 Target = Boxes.Num();
@@ -634,65 +495,17 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 
 		TArray<FVector> Candidates;
 		int32 RejProj = 0, RejLayer = 0, RejStart = 0, RejOverlap = 0;
-		constexpr int32 Grid = 40;
-		const float StepX = (NavMax.X - NavMin.X) / Grid;
-		const float StepY = (NavMax.Y - NavMin.Y) / Grid;
-		// World Partition 运行时只加载出生点附近导航块，ProjectPointToNavigation 大面积失败；
-		// 改用向下射线找本层地板（忽略宝箱自身），再抬高碰撞球做占位校验，全图可靠布点。
-		FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(LootFloorTrace), false);
-		for (AActor* B : Boxes)
-		{
-			if (IsValid(B)) TraceParams.AddIgnoredActor(B);
-		}
-		const auto IsValidLootSpot = [&](const FVector& Desired, FVector& OutSpot) -> bool
-		{
-			FHitResult Hit;
-			if (!World->LineTraceSingleByChannel(Hit,
-				FVector(Desired.X, Desired.Y, FloorZ + 2500.f),
-				FVector(Desired.X, Desired.Y, FloorZ - 2500.f),
-				ECC_WorldStatic, TraceParams) || !Hit.bBlockingHit || Hit.ImpactNormal.Z < 0.6f)
-			{
-				++RejProj; return false;
-			}
-			if (FMath::Abs(Hit.ImpactPoint.Z - FloorZ) >= LayerZTolerance) { ++RejLayer; return false; } // 同层，禁止地下二层/跨层
-			if (bHasStart && FVector::Dist2D(Hit.ImpactPoint, StartLoc) < PlayerStartSafeRadius) { ++RejStart; return false; }
-			// 球心抬高 350cm、半径 280cm：底沿离地 70cm，不碰地板但能挡住墙/障碍/其他箱子
-			if (World->OverlapBlockingTestByChannel(Hit.ImpactPoint + FVector(0.f, 0.f, 350.f), FQuat::Identity,
-				ECC_Pawn, FCollisionShape::MakeSphere(280.f))) { ++RejOverlap; return false; }
-			OutSpot = Hit.ImpactPoint;
-			return true;
-		};
-		for (int32 gx = 0; gx < Grid; ++gx)
-		{
-			for (int32 gy = 0; gy < Grid; ++gy)
-			{
-				const FVector Desired(
-					NavMin.X + StepX * (gx + FMath::FRandRange(0.1f, 0.9f)),
-					NavMin.Y + StepY * (gy + FMath::FRandRange(0.1f, 0.9f)),
-					FloorZ);
-				FVector Spot;
-				if (IsValidLootSpot(Desired, Spot)) Candidates.Add(Spot);
-			}
-		}
-		// 网格采样不足 Target*2 时全范围随机补候选（含完整碰撞校验）
-		for (int32 Attempt = 0; Candidates.Num() < Target * 2 && Attempt < 2500; ++Attempt)
-		{
-			const FVector Desired(FMath::FRandRange(NavMin.X, NavMax.X), FMath::FRandRange(NavMin.Y, NavMax.Y), FloorZ);
-			FVector Spot;
-			if (IsValidLootSpot(Desired, Spot)) Candidates.Add(Spot);
-		}
-		UE_LOG(LogTemp, Display, TEXT("[Director] 战利品层 Z=%.0f 候选 %d（拒绝：射线 %d / 跨层 %d / 出生点 %d / 碰撞 %d），NavMin=%s NavMax=%s"),
-			FloorZ, Candidates.Num(), RejProj, RejLayer, RejStart, RejOverlap,
-			*NavMin.ToCompactString(), *NavMax.ToCompactString());
+		SampleFloorCandidates(FloorZ, Boxes, Candidates, RejProj, RejLayer, RejStart, RejOverlap);
+		UE_LOG(LogTemp, Display, TEXT("[Director] 战利品层 Z=%.0f 候选 %d（拒绝：射线 %d / 跨层 %d / 出生点 %d / 碰撞 %d）"),
+			FloorZ, Candidates.Num(), RejProj, RejLayer, RejStart, RejOverlap);
 		if (Candidates.Num() <= 0)
 		{
-			UE_LOG(LogTemp, Warning, TEXT("[Director] 战利品层 Z=%.0f 无有效导航候选点，保留原位"), FloorZ);
+			UE_LOG(LogTemp, Warning, TEXT("[Director] 战利品层 Z=%.0f 无有效地面候选点，保留原位"), FloorZ);
 			for (AActor* Box : Boxes) NormalizeBox(Box);
 			return;
 		}
 
-		// 最远点贪心：首点随机，后续选“到已选点最小距离”最大的候选（扰动保证每局不同）。
-		// 先按 MinLootSpacing 硬约束防箱子重叠，不足目标时逐档放宽并保留覆盖最好的一轮。
+		// 最远点贪心：首点随机，后续选“到已选点最小距离”最大的候选（扰动保证每局不同）
 		TArray<FVector> BestSelected;
 		float Spacing = FMath::Max(50.f, MinLootSpacing);
 		for (int32 Relax = 0; Relax < 6 && BestSelected.Num() < Target; ++Relax, Spacing = FMath::Max(50.f, Spacing * 0.6f))
@@ -727,21 +540,15 @@ void ACyberRandomEnemyDirector::RandomizeLoot()
 		for (int32 i = 0; i < Target; ++i)
 		{
 			FVector Spot;
-			if (i < Selected.Num())
-			{
-				Spot = Selected[i];
-			}
+			if (i < Selected.Num()) Spot = Selected[i];
 			else if (Selected.Num() > 0)
 			{
-				// 候选点不足时在已选点附近补位，保证全部箱子统一尺寸与蓝光，不留在原点
 				const FVector& Base = Selected[i % Selected.Num()];
 				Spot = Base + FVector(FMath::FRandRange(-400.f, 400.f), FMath::FRandRange(-400.f, 400.f), 0.f);
 			}
-			else
-			{
-				continue;
-			}
-			Boxes[i]->SetActorLocation(Spot + FVector(0.f, 0.f, 10.f));
+			else continue;
+			// 贴地：直接放置射线命中面（不再额外抬高导致悬空）
+			Boxes[i]->SetActorLocation(Spot);
 			NormalizeBox(Boxes[i]);
 		}
 		float MinX = FLT_MAX, MaxX = -FLT_MAX, MinY = FLT_MAX, MaxY = -FLT_MAX;
@@ -993,4 +800,187 @@ int32 ACyberRandomEnemyDirector::CountAlivePredators() const
 		}
 	}
 	return Count;
+}
+
+
+void ACyberRandomEnemyDirector::SampleFloorCandidates(float FloorZ, const TArray<AActor*>& IgnoreActors,
+	TArray<FVector>& OutCandidates, int32& OutRejProj, int32& OutRejLayer, int32& OutRejStart, int32& OutRejOverlap) const
+{
+	UWorld* World = GetWorld();
+	if (!World) return;
+	FVector NavMin(-92490.f, -82597.f, -25000.f), NavMax(63386.f, 63313.f, 35000.f);
+	for (TActorIterator<ANavMeshBoundsVolume> It(World); It; ++It)
+	{
+		FVector Origin, Extent;
+		It->GetActorBounds(false, Origin, Extent);
+		NavMin.X = Origin.X - Extent.X; NavMin.Y = Origin.Y - Extent.Y;
+		NavMax.X = Origin.X + Extent.X; NavMax.Y = Origin.Y + Extent.Y;
+		break;
+	}
+	NavMin.X += 1500.f; NavMin.Y += 1500.f;
+	NavMax.X -= 1500.f; NavMax.Y -= 1500.f;
+
+	FVector StartLoc;
+	const bool bHasStart = GetPlayerStartLocation(StartLoc);
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(Big5FloorTrace), false);
+	for (AActor* B : IgnoreActors)
+	{
+		if (IsValid(B)) TraceParams.AddIgnoredActor(B);
+	}
+	const auto IsValidSpot = [&](const FVector& Desired, FVector& OutSpot) -> bool
+	{
+		FHitResult Hit;
+		// 射线窗口收紧到 ±1200cm，只打本层地板；夹层平台与上层结构不会被误认
+		if (!World->LineTraceSingleByChannel(Hit,
+			FVector(Desired.X, Desired.Y, FloorZ + 1200.f),
+			FVector(Desired.X, Desired.Y, FloorZ - 1200.f),
+			ECC_WorldStatic, TraceParams) || !Hit.bBlockingHit || Hit.ImpactNormal.Z < 0.85f)
+		{
+			++OutRejProj; return false;
+		}
+		// 同层硬校验：350cm 内，过滤 -2465 / 5611 等夹层命中
+		if (FMath::Abs(Hit.ImpactPoint.Z - FloorZ) >= 350.f) { ++OutRejLayer; return false; }
+		if (bHasStart && FVector::Dist2D(Hit.ImpactPoint, StartLoc) < PlayerStartSafeRadius) { ++OutRejStart; return false; }
+		if (World->OverlapBlockingTestByChannel(Hit.ImpactPoint + FVector(0.f, 0.f, 350.f), FQuat::Identity,
+			ECC_Pawn, FCollisionShape::MakeSphere(280.f))) { ++OutRejOverlap; return false; }
+		OutSpot = Hit.ImpactPoint;
+		return true;
+	};
+
+	constexpr int32 Grid = 40;
+	const float StepX = (NavMax.X - NavMin.X) / Grid;
+	const float StepY = (NavMax.Y - NavMin.Y) / Grid;
+	for (int32 gx = 0; gx < Grid; ++gx)
+	{
+		for (int32 gy = 0; gy < Grid; ++gy)
+		{
+			const FVector Desired(
+				NavMin.X + StepX * (gx + FMath::FRandRange(0.1f, 0.9f)),
+				NavMin.Y + StepY * (gy + FMath::FRandRange(0.1f, 0.9f)),
+				FloorZ);
+			FVector Spot;
+			if (IsValidSpot(Desired, Spot)) OutCandidates.Add(Spot);
+		}
+	}
+	for (int32 Attempt = 0; OutCandidates.Num() < 600 && Attempt < 2500; ++Attempt)
+	{
+		const FVector Desired(FMath::FRandRange(NavMin.X, NavMax.X), FMath::FRandRange(NavMin.Y, NavMax.Y), FloorZ);
+		FVector Spot;
+		if (IsValidSpot(Desired, Spot)) OutCandidates.Add(Spot);
+	}
+}
+
+void ACyberRandomEnemyDirector::SpawnRoamingEnemies(float FloorZ, const TArray<ECyberSpawnerEnemy>& Pool, int32 TargetCount,
+	int32& GlitchLeft, int32& SwarmLeft, int32& SentinelLeft, int32& ArbiterLeft, int32& OutSpawned, int32& OutFailed)
+{
+	if (TargetCount <= 0 || Pool.Num() <= 0) return;
+	UWorld* World = GetWorld();
+	if (!World) return;
+
+	TArray<FVector> Candidates;
+	int32 R1 = 0, R2 = 0, R3 = 0, R4 = 0;
+	SampleFloorCandidates(FloorZ, TArray<AActor*>(), Candidates, R1, R2, R3, R4);
+	if (Candidates.Num() <= 0)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[Director] 巡逻怪层 Z=%.0f 无有效候选点"), FloorZ);
+		return;
+	}
+	// 洗牌后均匀取点，怪物分布与物资箱位置无关
+	for (int32 i = Candidates.Num() - 1; i > 0; --i) Candidates.Swap(i, FMath::RandRange(0, i));
+
+	const auto BudgetLeft = [&](ECyberSpawnerEnemy T) -> int32
+	{
+		switch (T)
+		{
+		case ECyberSpawnerEnemy::Glitch: return GlitchLeft;
+		case ECyberSpawnerEnemy::SwarmHive: return SwarmLeft;
+		case ECyberSpawnerEnemy::Sentinel: return SentinelLeft;
+		case ECyberSpawnerEnemy::Arbiter: return ArbiterLeft;
+		default: return 0;
+		}
+	};
+	const auto Consume = [&](ECyberSpawnerEnemy T)
+	{
+		switch (T)
+		{
+		case ECyberSpawnerEnemy::Glitch: --GlitchLeft; break;
+		case ECyberSpawnerEnemy::SwarmHive: --SwarmLeft; break;
+		case ECyberSpawnerEnemy::Sentinel: --SentinelLeft; break;
+		case ECyberSpawnerEnemy::Arbiter: --ArbiterLeft; break;
+		default: break;
+		}
+	};
+
+	const int32 Limit = FMath::Min(TargetCount, Candidates.Num());
+	for (int32 i = 0; i < Limit; ++i)
+	{
+		TArray<ECyberSpawnerEnemy> Available;
+		for (const ECyberSpawnerEnemy T : Pool) if (BudgetLeft(T) > 0) Available.Add(T);
+		if (Available.Num() <= 0) break;
+		const ECyberSpawnerEnemy Type = Available[FMath::RandRange(0, Available.Num() - 1)];
+		Consume(Type);
+		const FVector& Point = Candidates[i];
+		if (Type == ECyberSpawnerEnemy::Sentinel)
+		{
+			PendingSentinelPoints.Add(Point);
+			++OutSpawned;
+		}
+		else if (SpawnEnemy(Type, Point))
+		{
+			++OutSpawned;
+		}
+		else
+		{
+			++OutFailed;
+		}
+	}
+}
+
+void ACyberRandomEnemyDirector::SpawnLootBoundHives(const TArray<AActor*>& Boxes, int32 Count)
+{
+	UWorld* World = GetWorld();
+	UClass* HiveClass = ResolveEnemyClass(ECyberSpawnerEnemy::SwarmHive);
+	if (!World || !HiveClass || Boxes.Num() <= 0 || Count <= 0) return;
+
+	TArray<AActor*> Shuffled = Boxes;
+	for (int32 i = Shuffled.Num() - 1; i > 0; --i) Shuffled.Swap(i, FMath::RandRange(0, i));
+	const int32 Limit = FMath::Min(Count, Shuffled.Num());
+	int32 Spawned = 0;
+	for (int32 i = 0; i < Limit; ++i)
+	{
+		AActor* Box = Shuffled[i];
+		if (!IsValid(Box)) continue;
+		const FVector Anchor = Box->GetActorLocation();
+		FVector BestPoint = FVector::ZeroVector;
+		bool bFound = false;
+		// 在箱旁 700~1300cm 找同层贴地点（排除箱顶与楼层夹层）
+		for (int32 Attempt = 0; Attempt < 12 && !bFound; ++Attempt)
+		{
+			const float Ang = FMath::FRandRange(0.f, 2.f * PI);
+			const float Dist = FMath::FRandRange(700.f, 1300.f);
+			const float X = Anchor.X + FMath::Cos(Ang) * Dist;
+			const float Y = Anchor.Y + FMath::Sin(Ang) * Dist;
+			FHitResult Hit;
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(HiveFloorTrace), false);
+			Params.AddIgnoredActor(Box);
+			if (World->LineTraceSingleByChannel(Hit, FVector(X, Y, Anchor.Z + 800.f), FVector(X, Y, Anchor.Z - 800.f),
+				ECC_WorldStatic, Params) && Hit.bBlockingHit && Hit.ImpactNormal.Z > 0.85f
+				&& FMath::Abs(Hit.ImpactPoint.Z - Anchor.Z) < 350.f)
+			{
+				BestPoint = Hit.ImpactPoint;
+				bFound = true;
+			}
+		}
+		if (!bFound) continue;
+		FActorSpawnParameters P;
+		P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		AActor* Hive = World->SpawnActor<AActor>(HiveClass, BestPoint, FRotator::ZeroRotator, P);
+		if (ASwarmHive* Swarm = Cast<ASwarmHive>(Hive))
+		{
+			Swarm->bLootTriggeredOnly = true;
+			Swarm->LinkedLoot = Box;
+			++Spawned;
+		}
+	}
+	UE_LOG(LogTemp, Display, TEXT("[Director] 绑定物资箱蜂巢生成 %d/%d（仅开箱触发）"), Spawned, Limit);
 }

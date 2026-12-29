@@ -42,4 +42,14 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI")
 	static FName StealMostValuableItem(APawn* Target);
+
+	/** 战利品开箱状态：仅蜂群通过此状态与物资箱联动，普通怪物不感知 */
+	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI|战利品")
+	static void NotifyLootSearchStarted(AActor* LootContainer, AActor* Searcher);
+
+	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI|战利品")
+	static void NotifyLootSearchStopped(AActor* LootContainer);
+
+	UFUNCTION(BlueprintCallable, Category = "赛博遗迹AI|战利品")
+	static bool IsLootBeingSearched(const AActor* LootContainer, AActor*& OutSearcher);
 };

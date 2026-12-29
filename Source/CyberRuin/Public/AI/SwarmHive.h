@@ -95,6 +95,22 @@ public:
 	UPROPERTY(EditAnywhere, Category = "蜂群")
 	float HoverZ = 150.f; // 距地悬停高度
 
+	/** 仅当玩家在绑定物资箱旁长按 E 开箱时才追击；普通怪物完全不参与物资箱联动 */
+	UPROPERTY(EditAnywhere, Category = "蜂群|物资箱联动")
+	bool bLootTriggeredOnly = true;
+
+	/** 绑定的物资箱（由刷怪导演设置；空则退化为旧封锁圈逻辑） */
+	UPROPERTY(EditAnywhere, Category = "蜂群|物资箱联动")
+	TObjectPtr<AActor> LinkedLoot = nullptr;
+
+	/** 玩家离绑定物资箱多近、且正在开箱时触发蜂群 */
+	UPROPERTY(EditAnywhere, Category = "蜂群|物资箱联动")
+	float LootTriggerRadius = 1600.f;
+
+	/** 玩家离绑定物资箱超过此距离立即脱战回巢 */
+	UPROPERTY(EditAnywhere, Category = "蜂群|物资箱联动")
+	float LoseTargetRadius = 2800.f;
+
 private:
 	void SpawnDrones();
 	void SteerAll(float DeltaTime, const FVector& Target, float Speed);

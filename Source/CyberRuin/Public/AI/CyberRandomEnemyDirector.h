@@ -110,23 +110,37 @@ public:
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	bool bRandomizeLoot = true;
 
-	/** 顶层/二层宝箱总数（含关卡已有箱子，不足则补刷，超出则清理；12-23 用户定稿 100/100=200 箱） */
+	/** 物资箱分层数量（12-29 用户定稿：地面层多、地下一层十几个二十几个、地下二层不生成） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 TopLootCount = 100;
+	int32 TopLootCount = 140;
 
 	UPROPERTY(EditAnywhere, Category = "战利品")
-	int32 MidLootCount = 100;
+	int32 MidLootCount = 18;
 
 	/** 宝箱统一 Actor Scale：主角实际缩放 4 倍（身高约 720cm），5.0 => 可见网格约 725×719×418cm（高度到角色胯骨/腰线） */
 	UPROPERTY(EditAnywhere, Category = "战利品")
 	float LootContainerScale = 5.0f;
 
-	/** 单个宝箱周围把守怪物数量（12-23 用户定稿：每箱 2~3 只） */
+	/** 旧字段保留兼容序列化：已取消「每箱把守怪」，怪物改为全层独立巡逻 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 MinEnemiesPerLoot = 2;
+	int32 MinEnemiesPerLoot = 0;
 
 	UPROPERTY(EditAnywhere, Category = "刷怪")
-	int32 MaxEnemiesPerLoot = 3;
+	int32 MaxEnemiesPerLoot = 0;
+
+	/** 与物资箱解绑后，各层独立巡逻的普通怪总数 */
+	UPROPERTY(EditAnywhere, Category = "刷怪")
+	int32 TopRoamingEnemyCount = 85;
+
+	UPROPERTY(EditAnywhere, Category = "刷怪")
+	int32 MidRoamingEnemyCount = 35;
+
+	/** 与物资箱联动的蜂巢数（仅这些蜂群会在玩家开箱时吸引过来） */
+	UPROPERTY(EditAnywhere, Category = "刷怪")
+	int32 TopLootHiveCount = 45;
+
+	UPROPERTY(EditAnywhere, Category = "刷怪")
+	int32 MidLootHiveCount = 8;
 
 	/** 出生点安全半径(cm)：此范围内不刷怪、不放宝箱 */
 	UPROPERTY(EditAnywhere, Category = "刷怪")
@@ -156,8 +170,16 @@ private:
 	/** 延迟启动入口：LoadMap 完成后再随机布防，避免阻塞切图 */
 	void RunDirector();
 
-	/** 给宝箱附加淡蓝色柔和辉光（无阴影点光） */
-	void AttachBlueGlow(AActor* Container) const;
+	/** 采样本层贴地合法候选点（地面射线+同层容差+出生点保护+碰撞校验），供物资箱/怪物共用 */
+	void SampleFloorCandidates(float FloorZ, const TArray<AActor*>& IgnoreActors, TArray<FVector>& OutCandidates,
+		int32& OutRejProj, int32& OutRejLayer, int32& OutRejStart, int32& OutRejOverlap) const;
+
+	/** 怪物与物资箱解绑：按层均匀贴地刷独立巡逻怪 */
+	void SpawnRoamingEnemies(float FloorZ, const TArray<ECyberSpawnerEnemy>& Pool, int32 TargetCount,
+		int32& GlitchLeft, int32& SwarmLeft, int32& SentinelLeft, int32& ArbiterLeft, int32& OutSpawned, int32& OutFailed);
+
+	/** 在选中的物资箱旁生成绑定蜂群（只有开该箱时蜂群才来） */
+	void SpawnLootBoundHives(const TArray<AActor*>& Boxes, int32 Count);
 
 	/** 取关卡玩家出生点（找不到返回 false） */
 	bool GetPlayerStartLocation(FVector& OutLoc) const;

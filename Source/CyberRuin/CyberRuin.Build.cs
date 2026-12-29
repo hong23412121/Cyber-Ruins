@@ -17,7 +17,11 @@ public class CyberRuin : ModuleRules
 			"GameplayTags",          // 原生 GameplayTag（Event.Enemy.Seen/Lost）
 			"EnhancedInput",         // ACyberTestPlayerController 挂 IMC 输入映射（测试关卡键位）
 			"StateTreeModule",       // UStateTree 资产类型 / FStateTreeTaskBase / FStateTreeConditionBase
-			"GameplayStateTreeModule" // UStateTreeAIComponent / FStateTreeAITaskBase / 引擎 MoveTo 任务
+			"GameplayStateTreeModule", // UStateTreeAIComponent / FStateTreeAITaskBase / 引擎 MoveTo 任务
+			"UMG",                   // 长按 E 开箱提示控件
+			"Slate",
+			"SlateCore",
+			"InputCore"              // EKeys::E 长按检测
 		});
 
 		// 编辑器内烘焙导航路径（BuildAIPaths → ANavigationDataChunkActor），打包目标不依赖 UnrealEd

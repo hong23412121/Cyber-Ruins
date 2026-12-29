@@ -55,7 +55,11 @@ void ASwarmHive::SpawnDrones()
 
 void ASwarmHive::Alert(float AlertSeconds)
 {
-	// 哨兵呼叫支援 = 点名期内蹲行不再"隐身"、断视线也继续追
+	// 物资箱联动模式下蜂群只听开箱，不接受哨兵呼叫/噪音等外部强制激活
+	if (bLootTriggeredOnly && IsValid(LinkedLoot))
+	{
+		return;
+	}
 	if (UWorld* World = GetWorld())
 	{
 		AlertedUntil = World->TimeSeconds + AlertSeconds;
@@ -86,29 +90,46 @@ void ASwarmHive::Tick(float DeltaSeconds)
 	}
 
 	ACharacter* Player = UGameplayStatics::GetPlayerCharacter(this, 0);
-	const bool bCrouched = Player && Player->GetCharacterMovement() && Player->GetCharacterMovement()->IsCrouching();
-	const bool bInZone = Player && FVector::Dist2D(Player->GetActorLocation(), Anchor) <= GuardRadius;
-	const bool bAlerted = World->TimeSeconds < AlertedUntil;
+	bool bEngage = false;
 
-	bool bAnchorLOS = false;
-	if (Player)
+	if (bLootTriggeredOnly && IsValid(LinkedLoot))
 	{
-		// 玩家胶囊默认阻挡 Visibility，必须忽略玩家自身，否则视线永远"被挡"
-		FHitResult LosHit;
-		FCollisionQueryParams LosParams;
-		LosParams.AddIgnoredActor(Player);
-		LosParams.TraceTag = TEXT("SwarmAnchorLOS");
-		bAnchorLOS = !World->LineTraceSingleByChannel(
-			LosHit, Anchor + FVector(0.f, 0.f, HoverZ), Player->GetActorLocation(), ECC_Visibility, LosParams);
+		// 新规则：有且仅有「玩家在绑定物资箱旁持续按 E 开箱」才会吸引蜂群并攻击；
+		// 玩家松手、完成搜索或跑远离开箱子 → 立刻失去目标回巢，普通路过不触发。
+		if (IsValid(Player))
+		{
+			AActor* Searcher = nullptr;
+			const bool bSearching = UCyberAIFunctionLibrary::IsLootBeingSearched(LinkedLoot, Searcher)
+				&& IsValid(Searcher) && Searcher == Player;
+			const float DistToLoot = FVector::Dist2D(Player->GetActorLocation(), LinkedLoot->GetActorLocation());
+			bEngage = bSearching && DistToLoot <= FMath::Min(LootTriggerRadius, LoseTargetRadius);
+		}
+	}
+	else
+	{
+		// 非联动蜂群（保留旧封锁圈逻辑供其它关卡使用）
+		const bool bCrouched = Player && Player->GetCharacterMovement() && Player->GetCharacterMovement()->IsCrouching();
+		const bool bInZone = Player && FVector::Dist2D(Player->GetActorLocation(), Anchor) <= GuardRadius;
+		const bool bAlerted = World->TimeSeconds < AlertedUntil;
+
+		bool bAnchorLOS = false;
+		if (Player)
+		{
+			FHitResult LosHit;
+			FCollisionQueryParams LosParams;
+			LosParams.AddIgnoredActor(Player);
+			LosParams.TraceTag = TEXT("SwarmAnchorLOS");
+			bAnchorLOS = !World->LineTraceSingleByChannel(
+				LosHit, Anchor + FVector(0.f, 0.f, HoverZ), Player->GetActorLocation(), ECC_Visibility, LosParams);
+		}
+		bEngage = bAlerted || (bInZone && !bCrouched && bAnchorLOS);
 	}
 
-	// 核心规则：蹲行 = 对蜂群隐身；墙后断视线 = 脱离封锁；被哨兵点名 = 无视前两条
-	const bool bEngage = bAlerted || (bInZone && !bCrouched && bAnchorLOS);
 	const ESwarmState NewState = bEngage ? ESwarmState::Engage : ESwarmState::Idle;
 	if (NewState != CurrentState)
 	{
 		UE_LOG(LogTemp, Display, TEXT("[蜂群] %s %s"), *GetNameSafe(this),
-			NewState == ESwarmState::Engage ? TEXT("转入 Engage：站立玩家进入封锁圈") : TEXT("转回 Idle：脱离封锁圈/蹲行隐身/断视线"));
+			NewState == ESwarmState::Engage ? TEXT("转入 Engage：玩家正在开绑定物资箱") : TEXT("转回 Idle：停止开箱/远离物资箱"));
 		CurrentState = NewState;
 	}
 
